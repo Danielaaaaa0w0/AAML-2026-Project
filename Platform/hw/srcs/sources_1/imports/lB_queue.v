@@ -33,7 +33,7 @@ reg [CNT_WIDTH-1:0] count;
 
 wire empty = (count == 0);
 wire full  = (count == DEPTH);
-wire accept = ~full | pop_i;
+wire accept = ~full;
 wire valid  = ~empty;
 
 integer i;
@@ -43,14 +43,18 @@ assign is_full = full;
 assign is_empty = empty;
 assign count_o = count;
 
+// Separate RAM write from flush_i/pop_i to break backend->frontend timing path.
+always @(posedge clk_i) begin
+    if (accept && push_i) begin
+        ram_q[wr_ptr] <= data_i;
+    end
+end
+
 always @(posedge clk_i or negedge rst_n) begin
     if (~rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
     end else if (flush_i)begin // flush
 		wr_ptr <= 0;
 		rd_ptr <= 0;
@@ -58,7 +62,6 @@ always @(posedge clk_i or negedge rst_n) begin
 	end else begin
         // Push
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
             wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
         end
 

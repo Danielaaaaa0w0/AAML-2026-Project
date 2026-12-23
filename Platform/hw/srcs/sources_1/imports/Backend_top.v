@@ -129,7 +129,10 @@ wire        control_resolved = EX_pc_valid_out && EX_done &&
 wire        EX_is_jalr = EX_is_j_out &&
                          ((EX_inst_out & `INST_JALR_MASK) == `INST_JALR);
 wire        control_taken = EX_is_j_out || (EX_is_br_out && br_taken);
-wire [31:0] control_target = {ALU_out[31:2], 2'b00};
+// Compute branch/jump target directly (PC+imm or rs1+imm) instead of routing
+// through the full ALU/shifter mux, cutting ~2.5ns off redirect_pc_o -> pc_reg.
+wire [31:0] control_target_raw = (EX_is_jalr ? EX_fwd_data1 : EX_pc_out) + EX_imm_out;
+wire [31:0] control_target = {control_target_raw[31:2], 2'b00};
 wire [31:0] control_next_pc = control_taken ? control_target : EX_pc_p4_out;
 
 // Conditional branches compare only the predicted and resolved directions.
@@ -154,6 +157,7 @@ wire redirect_flush = control_mispredict | fencei_flush;
 // RAS speculative redirect -- see RAS.v's header comment for why this is
 // guaranteed mutually exclusive with redirect_flush firing the same cycle.
 wire ras_predict_valid;
+wire ras_predict_no_flush;
 wire [31:0] ras_predict_pc;
 
 // EX_done says three things at once: "my unit finished", "I am a bubble" and
@@ -165,9 +169,12 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
-wire ras_clear;
+wire ras_clear, ras_stall_clear;
 
-assign redirect_valid_o = redirect_flush | ras_predict_valid;
+// Boolean identity: redirect_flush | (~redirect_flush & ras_predict_no_flush)
+//                 = redirect_flush | ras_predict_no_flush.
+// Cuts ~2ns of m_RAS routing off redirect_valid_o and ID_clear.
+assign redirect_valid_o = redirect_flush | ras_predict_no_flush;
 assign redirect_pc_o    = redirect_flush
     ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
     : ras_predict_pc;
@@ -204,7 +211,7 @@ PipelineCtrl m_PipelineCtrl(
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
     .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
-    .ras_redirect_valid_i (ras_predict_valid),
+    .ras_redirect_valid_i (ras_predict_no_flush),
 
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
@@ -212,7 +219,8 @@ PipelineCtrl m_PipelineCtrl(
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
-    .ras_clear_o (ras_clear)
+    .ras_clear_o (ras_clear),
+    .ras_stall_clear_o (ras_stall_clear)
 );
 
 wire        ID_pc_valid_out;
@@ -248,11 +256,12 @@ Decode m_ID(
 // execution result, since EX_jalr_mispredicted's fallback still applies).
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
-    .en         (EX_en), .clear      (ras_clear),
+    .en         (EX_en), .clear      (ras_clear), .stall_clear (ras_stall_clear),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
-    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
+    .predict_valid_o (ras_predict_valid), .predict_no_flush_o (ras_predict_no_flush),
+    .predict_pc_o    (ras_predict_pc)
 );
 
 // Prediction metadata follows the same enables and clears as the instruction
@@ -412,8 +421,12 @@ wire id_rs1_hazard = (decode_rs1 != 5'd0) &
 // compare + the ALU's carry-chain adder on the path feeding
 // redirect_valid_o, which fans out to the whole frontend instruction
 // buffer's flush logic and blew timing by -2.8ns when first tried.
-wire [31:0] id_jalr_target = reg_data1_out + decode_imm;
-wire        id_jalr_target_valid = ~id_rs1_hazard;
+// Half-cycle timing fix (negedge Register -> posedge EX): RAS only predicts
+// `ret` (jalr x0, x1/x5, 0) whose imm is 0. Dropping the 32-bit adder here
+// and gating validity on (decode_imm == 0) removes ~3.5ns from the half-cycle
+// path while remaining 100% safe (any non-zero imm falls back to EX resolution).
+wire [31:0] id_jalr_target = reg_data1_out;
+wire        id_jalr_target_valid = ~id_rs1_hazard & (decode_imm == 32'd0);
 
 // EX's own live-signal-derived reg_wr_en, shared by both the pending buffer
 // (below) and the direct/normal path -- ~EX_is_mem_op: a load/store/CBO/

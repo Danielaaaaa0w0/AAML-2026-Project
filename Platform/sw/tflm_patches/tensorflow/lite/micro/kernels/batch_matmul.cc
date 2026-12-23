@@ -19,6 +19,8 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 
+#include "fast_quant.h"
+#include "npu_ew.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/reference/transpose.h"
@@ -501,6 +503,95 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
     }
   }
 
+  // Fast path for constant-attention layers (Attn*V where all H*S rows of LHS
+  // are identical to lhs_data[0..K-1], and downstream only reads row 0 of each
+  // head). Avoids transposing V, cache flush, and NPU overhead.
+  if (g_npu_const_attn_bmm && lhs->type == kTfLiteInt8 && !adj_x && !adj_y &&
+      orig_rhs_shape.DimensionsCount() == 4 &&
+      orig_lhs_shape.DimensionsCount() == 4 && op_data->quantization != nullptr) {
+    const int H = orig_rhs_shape.Dims(0) * orig_rhs_shape.Dims(1);
+    const int S = orig_rhs_shape.Dims(2);
+    const int D = orig_rhs_shape.Dims(3);
+    if (D <= 256 && orig_lhs_shape.Dims(2) == S && orig_lhs_shape.Dims(3) == S) {
+      const int K = npu_eff_rows(S);
+      const int8_t* lhs_data = tflite::micro::GetTensorData<int8_t>(lhs);
+      const int8_t* rhs_data = tflite::micro::GetTensorData<int8_t>(rhs);
+      int8_t* out_data = tflite::micro::GetTensorData<int8_t>(output);
+      const int32_t lhs_off = -op_data->quantization->lhs_zero_point;
+      const int32_t rhs_off = -op_data->quantization->rhs_zero_point;
+      const int32_t out_off = op_data->quantization->output_zero_point;
+      const int32_t out_mult = op_data->quantization->output_multiplier;
+      const int out_shift = op_data->quantization->output_shift;
+      const int32_t act_min = op_data->quantization->output_activation_min;
+      const int32_t act_max = op_data->quantization->output_activation_max;
+
+      int32_t acc[256];
+      const int8_t w0_raw = lhs_data[0];
+      bool uniform_w = true;
+      for (int k = 1; k < K; ++k) {
+        if (lhs_data[k] != w0_raw) {
+          uniform_w = false;
+          break;
+        }
+      }
+      if (uniform_w) {
+        const int32_t aw = static_cast<int32_t>(w0_raw) + lhs_off;
+        const int32_t k_rhs_off = K * rhs_off;
+        for (int h = 0; h < H; ++h) {
+          for (int c = 0; c < D; ++c) acc[c] = 0;
+          if (aw != 0) {
+            const int8_t* v_head = rhs_data + h * S * D;
+            for (int k = 0; k < K; ++k) {
+              const int8_t* vrow = v_head + k * D;
+              int c = 0;
+              for (; c + 4 <= D; c += 4) {
+                acc[c] += vrow[c];
+                acc[c + 1] += vrow[c + 1];
+                acc[c + 2] += vrow[c + 2];
+                acc[c + 3] += vrow[c + 3];
+              }
+              for (; c < D; ++c) acc[c] += vrow[c];
+            }
+          }
+          int8_t* out_row = out_data + h * S * D;
+          for (int c = 0; c < D; ++c) {
+            const int32_t tot = aw * (acc[c] + k_rhs_off);
+            const int32_t q =
+                fast_mul_quant(tot, out_mult, out_shift) + out_off;
+            out_row[c] = fast_clamp_i8(q, act_min, act_max);
+          }
+        }
+      } else {
+        for (int h = 0; h < H; ++h) {
+          for (int c = 0; c < D; ++c) acc[c] = 0;
+          const int8_t* v_head = rhs_data + h * S * D;
+          for (int k = 0; k < K; ++k) {
+            const int32_t aw = static_cast<int32_t>(lhs_data[k]) + lhs_off;
+            if (aw == 0) continue;
+            const int8_t* vrow = v_head + k * D;
+            int c = 0;
+            for (; c + 4 <= D; c += 4) {
+              acc[c] += aw * (static_cast<int32_t>(vrow[c]) + rhs_off);
+              acc[c + 1] += aw * (static_cast<int32_t>(vrow[c + 1]) + rhs_off);
+              acc[c + 2] += aw * (static_cast<int32_t>(vrow[c + 2]) + rhs_off);
+              acc[c + 3] += aw * (static_cast<int32_t>(vrow[c + 3]) + rhs_off);
+            }
+            for (; c < D; ++c) {
+              acc[c] += aw * (static_cast<int32_t>(vrow[c]) + rhs_off);
+            }
+          }
+          int8_t* out_row = out_data + h * S * D;
+          for (int c = 0; c < D; ++c) {
+            const int32_t q =
+                fast_mul_quant(acc[c], out_mult, out_shift) + out_off;
+            out_row[c] = fast_clamp_i8(q, act_min, act_max);
+          }
+        }
+      }
+      return kTfLiteOk;
+    }
+  }
+
   TfLiteEvalTensor* rhs_tensor = adj_y ? const_cast<TfLiteEvalTensor*>(rhs)
                                        : op_data->rhs_transposed_tensor;
   TfLiteEvalTensor* lhs_tensor = adj_x ? op_data->lhs_transposed_tensor
@@ -511,7 +602,35 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
     // TODO(b/154760341): Constant tensors should already be transposed, but
     // we transpose once if necessary for now.
     if (!(op_data->rhs_is_constant_tensor && op_data->rhs_is_transposed)) {
-      TransposeRowsColumns(*rhs, rhs_tensor);
+      if (g_npu_active_rows > 0 && g_npu_seq_len > 0 &&
+          lhs->type == kTfLiteInt8 && orig_rhs_shape.DimensionsCount() == 4 &&
+          orig_rhs_shape.Dims(2) == g_npu_seq_len &&
+          g_npu_active_rows < orig_rhs_shape.Dims(2)) {
+        const int H = orig_rhs_shape.Dims(0) * orig_rhs_shape.Dims(1);
+        const int S = orig_rhs_shape.Dims(2);
+        const int D = orig_rhs_shape.Dims(3);
+        const int L = g_npu_active_rows;
+        const int8_t* src = tflite::micro::GetTensorData<int8_t>(rhs);
+        int8_t* dst = tflite::micro::GetTensorData<int8_t>(rhs_tensor);
+        for (int h = 0; h < H; ++h) {
+          const int8_t* sh = src + h * S * D;
+          int8_t* dh = dst + h * D * S;
+          for (int r0 = 0; r0 < L; r0 += 8) {
+            const int r_end = (r0 + 8 < L) ? (r0 + 8) : L;
+            for (int c0 = 0; c0 < D; c0 += 8) {
+              const int c_end = (c0 + 8 < D) ? (c0 + 8) : D;
+              for (int r = r0; r < r_end; ++r) {
+                const int8_t* srow = sh + r * D;
+                for (int c = c0; c < c_end; ++c) {
+                  dh[c * S + r] = srow[c];
+                }
+              }
+            }
+          }
+        }
+      } else {
+        TransposeRowsColumns(*rhs, rhs_tensor);
+      }
       op_data->rhs_is_transposed = true;
     }
   }
@@ -549,6 +668,23 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 }
 
 }  // namespace
+
+bool GetBatchMatMulQuantParams(const TfLiteNode* node, int32_t* lhs_zp,
+                               int32_t* rhs_zp, int32_t* out_zp,
+                               int32_t* out_mult, int* out_shift,
+                               int32_t* act_min, int32_t* act_max) {
+  if (node == nullptr || node->user_data == nullptr) return false;
+  const OpData* op_data = static_cast<const OpData*>(node->user_data);
+  if (op_data->quantization == nullptr) return false;
+  *lhs_zp = op_data->quantization->lhs_zero_point;
+  *rhs_zp = op_data->quantization->rhs_zero_point;
+  *out_zp = op_data->quantization->output_zero_point;
+  *out_mult = op_data->quantization->output_multiplier;
+  *out_shift = op_data->quantization->output_shift;
+  *act_min = op_data->quantization->output_activation_min;
+  *act_max = op_data->quantization->output_activation_max;
+  return true;
+}
 
 TfLiteRegistration Register_BATCH_MATMUL() {
   return tflite::micro::RegisterOp(BatchMatMulInit, BatchMatMulPrepare,

@@ -31,6 +31,7 @@ module RAS #(
     input  wire        rst_n,
     input  wire        en,
     input  wire        clear,
+    input  wire        stall_clear,
 
     input  wire        id_valid,
     input  wire [31:0] id_inst,
@@ -39,6 +40,7 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
+    output wire        predict_no_flush_o,
     output wire [31:0] predict_pc_o
 );
 
@@ -55,23 +57,28 @@ wire rs1_is_link = (id_rs1 == 5'd1) | (id_rs1 == 5'd5);
 wire is_call   = id_valid & (is_jal | is_jalr) & rd_is_link;
 wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
-wire fire = en & ~clear;
+wire fire          = en & ~clear;
+wire fire_no_flush = en & ~stall_clear;
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
-assign predict_pc_o    = stack[sp - 1'b1];
+assign predict_valid_o    = fire          & is_return & (sp != {PTR_W{1'b0}});
+assign predict_no_flush_o = fire_no_flush & is_return & (sp != {PTR_W{1'b0}});
+assign predict_pc_o       = stack[sp - 1'b1];
+
+// Writing stack[sp] never overwrites live entries (0..sp-1), so gating the
+// data write on fire_no_flush (no redirect_flush) while committing `sp` on
+// `fire` is 100% cycle-identical and removes 256 FFs from redirect_flush.
+always @(posedge clk) begin
+    if (fire_no_flush && is_call && (sp != DEPTH[PTR_W-1:0])) begin
+        stack[sp] <= id_pc_p4;
+    end
+end
 
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
         sp <= {PTR_W{1'b0}};
     end else if (fire) begin
         if (is_call) begin
-            // Silently saturate on overflow (deeper call nesting than
-            // DEPTH): the newest call's return address is simply not
-            // tracked, so its eventual return falls back to the normal
-            // EX-verified flush -- a missed prediction opportunity, not a
-            // correctness risk.
             if (sp != DEPTH[PTR_W-1:0]) begin
-                stack[sp] <= id_pc_p4;
                 sp <= sp + 1'b1;
             end
         end else if (is_return & (sp != {PTR_W{1'b0}})) begin
