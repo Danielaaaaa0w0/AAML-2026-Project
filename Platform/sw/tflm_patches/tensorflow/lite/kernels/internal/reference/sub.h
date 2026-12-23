@@ -292,12 +292,13 @@ void BroadcastQuantSubSlow(const ArithmeticParams& params,
     // Fast scalar input1: () - (..., C)
     if (in1_size == 1 && in2_size == out_size) {
       const int32_t s1 = fast_mul_quant_le1(
-          (params.input1_offset + in1[0]) << lshift, params.input1_multiplier,
-          params.input1_shift);
+          fast_lshift_i32(params.input1_offset + in1[0], lshift),
+          params.input1_multiplier, params.input1_shift);
       int8_t out_lut[256];
       for (int u = 0; u < 256; ++u) {
         const int32_t s2 = fast_mul_quant_le1(
-            (params.input2_offset + static_cast<int8_t>(u)) << lshift,
+            fast_lshift_i32(params.input2_offset + static_cast<int8_t>(u),
+                            lshift),
             params.input2_multiplier, params.input2_shift);
         const int32_t q =
             fast_mul_quant_le1(s1 - s2, params.output_multiplier,
@@ -372,12 +373,12 @@ void BroadcastQuantSubSlow(const ArithmeticParams& params,
       int32_t lut2[256];
       for (int u = 0; u < 256; ++u) {
         const int8_t v = static_cast<int8_t>(u);
-        lut1[u] = fast_mul_quant_le1((params.input1_offset + v) << lshift,
-                                     params.input1_multiplier,
-                                     params.input1_shift);
-        lut2[u] = fast_mul_quant_le1((params.input2_offset + v) << lshift,
-                                     params.input2_multiplier,
-                                     params.input2_shift);
+        lut1[u] = fast_mul_quant_le1(
+            fast_lshift_i32(params.input1_offset + v, lshift),
+            params.input1_multiplier, params.input1_shift);
+        lut2[u] = fast_mul_quant_le1(
+            fast_lshift_i32(params.input2_offset + v, lshift),
+            params.input2_multiplier, params.input2_shift);
       }
       const int32_t out_mult = params.output_multiplier;
       const int rshift = -params.output_shift;

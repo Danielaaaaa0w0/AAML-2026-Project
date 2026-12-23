@@ -44,6 +44,7 @@ namespace tflite {
 
 const ArithmeticParams* GetSqDiffArithmeticParams(const TfLiteNode* node);
 int8_t EvalRsqrtInt8Fast(const TfLiteNode* node, int8_t v);
+int32_t GetRsqrtInputOffset(const TfLiteNode* node);
 bool GetBatchMatMulQuantParams(const TfLiteNode* node, int32_t* lhs_zp,
                                int32_t* rhs_zp, int32_t* out_zp,
                                int32_t* out_mult, int* out_shift,
@@ -88,6 +89,7 @@ enum OptOpMode : uint8_t {
 };
 
 bool g_opt_ready = false;
+bool g_arena_verified = false;
 size_t g_opt_num_ops = 0;
 int g_opt_seq_len = 0;
 uint8_t g_opt_mode[kMaxOptOps];
@@ -99,18 +101,25 @@ int16_t g_opt_aux_t2[kMaxOptOps];
 int16_t g_opt_tr_d1[kMaxOptOps];
 int16_t g_opt_tr_d2[kMaxOptOps];
 int16_t g_opt_tr_d3[kMaxOptOps];
+int16_t g_opt_skip_op0[kMaxOptOps];
+int16_t g_opt_skip_op1[kMaxOptOps];
+int16_t g_opt_skip_op2[kMaxOptOps];
+int16_t g_opt_skip_op3[kMaxOptOps];
+int16_t g_opt_bmm_v_tr_op[kMaxOptOps];
+int16_t g_opt_bmm_v_rs_op[kMaxOptOps];
 int8_t g_opt_aux_c[kMaxOptOps];
 bool g_tensor_is_const_val[kMaxOptTensors];
 int8_t g_tensor_const_val[kMaxOptTensors];
 bool g_tensor_is_ro[kMaxOptTensors];
 
-// Precomputed exact lookup tables built once in PrepareSubgraphs() so Invoke()
-// performs zero soft-float MEAN / RSQRT / Softmax reciprocal evaluations.
+// Precomputed exact lookup tables built once in PrepareSubgraphs() so fused
+// LayerNorm / Softmax ops avoid soft-float MEAN, RSQRT, and reciprocal calls.
 constexpr int kMaxPrecompLN = 24;
 struct LnPrecomp {
   int32_t m0_thr[256];      // m0_thr[1+k] = min sum_x for mean_v >= -127 + k
   int32_t m2_thr[256];      // m2_thr[1+k] = min sum_sq for var_v >= -127 + k
   int8_t var_to_inv_std[256];
+  bool var_valid[256];      // matches RsqrtEval domain check (ve >= input_offset)
 };
 LnPrecomp g_ln_precomp[kMaxPrecompLN];
 int g_ln_precomp_cnt = 0;
@@ -348,10 +357,12 @@ bool TensorMatchesRowM(const Tensor* tensor, int target_M) {
 
 int8_t EvalAddInt8(const OpDataAdd* ad, int8_t x, int8_t y) {
   const int32_t s1 = fast_mul_quant_le1(
-      (ad->input1_offset + static_cast<int32_t>(x)) << ad->left_shift,
+      fast_lshift_i32(ad->input1_offset + static_cast<int32_t>(x),
+                      ad->left_shift),
       ad->input1_multiplier, ad->input1_shift);
   const int32_t s2 = fast_mul_quant_le1(
-      (ad->input2_offset + static_cast<int32_t>(y)) << ad->left_shift,
+      fast_lshift_i32(ad->input2_offset + static_cast<int32_t>(y),
+                      ad->left_shift),
       ad->input2_multiplier, ad->input2_shift);
   const int32_t q =
       fast_mul_quant_le1(s1 + s2, ad->output_multiplier, ad->output_shift) +
@@ -361,10 +372,12 @@ int8_t EvalAddInt8(const OpDataAdd* ad, int8_t x, int8_t y) {
 
 int8_t EvalSubInt8(const OpDataSub* sd, int8_t x, int8_t y) {
   const int32_t s1 = fast_mul_quant_le1(
-      (sd->input1_offset + static_cast<int32_t>(x)) << sd->left_shift,
+      fast_lshift_i32(sd->input1_offset + static_cast<int32_t>(x),
+                      sd->left_shift),
       sd->input1_multiplier, sd->input1_shift);
   const int32_t s2 = fast_mul_quant_le1(
-      (sd->input2_offset + static_cast<int32_t>(y)) << sd->left_shift,
+      fast_lshift_i32(sd->input2_offset + static_cast<int32_t>(y),
+                      sd->left_shift),
       sd->input2_multiplier, sd->input2_shift);
   const int32_t q =
       fast_mul_quant_le1(s1 - s2, sd->output_multiplier, sd->output_shift) +
@@ -439,6 +452,56 @@ bool IsRow0CompatibleOp(int32_t code, const SubGraph* subgraph,
   return true;
 }
 
+bool IsMeanLastAxis(const Model* model, const SubGraph* subgraph,
+                    const TfLiteNode& node) {
+  if (node.inputs == nullptr || node.inputs->size < 2) return false;
+  const int in0 = node.inputs->data[0];
+  const int ax_t = node.inputs->data[1];
+  if (in0 < 0 || ax_t < 0) return false;
+  const Tensor* in0_tensor = subgraph->tensors()->Get(in0);
+  const Tensor* ax_tensor = subgraph->tensors()->Get(ax_t);
+  if (in0_tensor->shape() == nullptr || !TensorIsConstant(model, ax_tensor)) {
+    return false;
+  }
+  const auto* ax_buf = model->buffers()->Get(ax_tensor->buffer())->data();
+  if (ax_buf->size() != sizeof(int32_t)) return false;
+  int32_t ax_val = 0;
+  std::memcpy(&ax_val, ax_buf->data(), sizeof(int32_t));
+  const int in0_rank = static_cast<int>(in0_tensor->shape()->size());
+  if (ax_val < 0) ax_val += in0_rank;
+  return ax_val == in0_rank - 1;
+}
+
+// Verify tensor is constant or broadcasts identically across heads & query rows
+// for a 4D [1, H, S, S] attention score tensor.
+bool IsConstOrRowBroadcastTensor(const SubGraph* subgraph, int tid) {
+  if (tid < 0) return false;
+  if (g_tensor_is_const_val[tid]) return true;
+  const Tensor* t = subgraph->tensors()->Get(tid);
+  if (t == nullptr || t->shape() == nullptr) return true;
+  const auto* sh = t->shape();
+  const int rank = static_cast<int>(sh->size());
+  if (rank <= 1) return true;
+  if (rank == 2) return sh->Get(0) == 1;
+  if (rank == 3) return sh->Get(0) == 1 && sh->Get(1) == 1;
+  if (rank == 4) return sh->Get(0) == 1 && sh->Get(1) == 1 && sh->Get(2) == 1;
+  return false;
+}
+
+bool IsConst1DInt8OfSize(const Model* model, const SubGraph* subgraph, int tid,
+                         int expected_len) {
+  if (tid < 0) return false;
+  const Tensor* t = subgraph->tensors()->Get(tid);
+  if (!TensorIsConstant(model, t) || t->type() != TensorType_INT8 ||
+      t->shape() == nullptr || t->shape()->size() < 1) {
+    return false;
+  }
+  int flat = 1;
+  for (size_t d = 0; d < t->shape()->size(); ++d) flat *= t->shape()->Get(d);
+  const int last = t->shape()->Get(t->shape()->size() - 1);
+  return flat == expected_len && last == expected_len;
+}
+
 bool IsTransposePerm0213(const Model* model, const SubGraph* subgraph,
                          const TfLiteNode& node) {
   if (node.inputs == nullptr || node.inputs->size != 2) return false;
@@ -478,11 +541,16 @@ void RunFusedAttnMulSoftmax(const SubgraphAllocations& alloc, size_t sm_op,
   const int max_cnt = sp.max_cnt;
   const int8_t* mul_lut = sp.mul_lut;
   const int8_t* val_for_cnt = sp.val_for_cnt;
+  const uintptr_t in_addr = reinterpret_cast<uintptr_t>(in_data);
+  const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out_data);
+  const bool rev_rows =
+      (out_addr > in_addr) && (out_addr < in_addr + total_bytes);
 
   if (sp.mono_inc) {
     const int8_t* lo_for_val = sp.lo_for_val;
     const int8_t v_hi1 = val_for_cnt[1];
-    for (int r = 0; r < outer; ++r) {
+    for (int ri = 0; ri < outer; ++ri) {
+      const int r = rev_rows ? (outer - 1 - ri) : ri;
       const int8_t* srow = in_data + r * depth;
       int8_t* drow = out_data + r * depth;
       int raw_max = srow[0];
@@ -555,16 +623,23 @@ void RunFusedAttnMulSoftmax(const SubgraphAllocations& alloc, size_t sm_op,
           if (srow[j] >= raw_lo) ++cnt;
         }
         const int8_t v_hi = (cnt <= max_cnt) ? val_for_cnt[cnt] : -128;
-        // Must be in-place safe (srow may alias drow in TFLM arena!).
-        for (int j = 0; j < depth; ++j) {
-          drow[j] = (srow[j] >= raw_lo) ? v_hi : -128;
+        // Overlap-safe for all pointer offsets: iterate backward when out > in.
+        if (rev_rows) {
+          for (int j = depth - 1; j >= 0; --j) {
+            drow[j] = (srow[j] >= raw_lo) ? v_hi : -128;
+          }
+        } else {
+          for (int j = 0; j < depth; ++j) {
+            drow[j] = (srow[j] >= raw_lo) ? v_hi : -128;
+          }
         }
       }
     }
     return;
   }
 
-  for (int r = 0; r < outer; ++r) {
+  for (int ri = 0; ri < outer; ++ri) {
+    const int r = rev_rows ? (outer - 1 - ri) : ri;
     const int8_t* srow = in_data + r * depth;
     int8_t* drow = out_data + r * depth;
     int8_t max_v = mul_lut[static_cast<uint8_t>(srow[0])];
@@ -579,8 +654,14 @@ void RunFusedAttnMulSoftmax(const SubgraphAllocations& alloc, size_t sm_op,
       }
     }
     const int8_t v_hi = (cnt <= max_cnt) ? val_for_cnt[cnt] : -128;
-    for (int c = 0; c < depth; ++c) {
-      drow[c] = (mul_lut[static_cast<uint8_t>(srow[c])] == max_v) ? v_hi : -128;
+    if (rev_rows) {
+      for (int c = depth - 1; c >= 0; --c) {
+        drow[c] = (mul_lut[static_cast<uint8_t>(srow[c])] == max_v) ? v_hi : -128;
+      }
+    } else {
+      for (int c = 0; c < depth; ++c) {
+        drow[c] = (mul_lut[static_cast<uint8_t>(srow[c])] == max_v) ? v_hi : -128;
+      }
     }
   }
 }
@@ -890,7 +971,8 @@ void RunDmaTrans4D(const SubgraphAllocations& alloc, int src_t, int dst_t,
 
 // Hardware DMA + 1-word/cycle Streaming Residual / Elementwise ADD
 // bcast_in: -1 = full/row0, 0 = in0 is row-0 broadcast, 1 = in1 is row-0 broadcast
-void RunDmaAdd(const SubgraphAllocations& alloc, size_t op_idx,
+// Returns false only on conflicting dual opposite-direction partial overlaps.
+bool RunDmaAdd(const SubgraphAllocations& alloc, size_t op_idx,
                bool row0_only, int bcast_in) {
   const TfLiteNode& node = alloc.node_and_registrations[op_idx].node;
   const OpDataAdd* ad = static_cast<const OpDataAdd*>(node.user_data);
@@ -914,6 +996,24 @@ void RunDmaAdd(const SubgraphAllocations& alloc, size_t op_idx,
   const int8_t* in1 = t1->data.int8;
   int8_t* out = to->data.int8;
 
+  const uintptr_t o_addr = reinterpret_cast<uintptr_t>(out);
+  const uintptr_t a0_addr = reinterpret_cast<uintptr_t>(in0);
+  const uintptr_t a1_addr = reinterpret_cast<uintptr_t>(in1);
+  const bool ov0 = (bcast_in != 0) && (o_addr != a0_addr) &&
+                   (o_addr < a0_addr + total_bytes) &&
+                   (a0_addr < o_addr + total_bytes);
+  const bool ov1 = (bcast_in != 1) && (o_addr != a1_addr) &&
+                   (o_addr < a1_addr + total_bytes) &&
+                   (a1_addr < o_addr + total_bytes);
+  const bool up0 = ov0 && (o_addr > a0_addr);
+  const bool dn0 = ov0 && (o_addr < a0_addr);
+  const bool up1 = ov1 && (o_addr > a1_addr);
+  const bool dn1 = ov1 && (o_addr < a1_addr);
+  if ((up0 || up1) && (dn0 || dn1)) {
+    return false;
+  }
+  const bool rev_rows = (up0 || up1);
+
 #if defined(__riscv) && !defined(CFU_SOFTWARE_DEFINED)
   if ((C & 3) == 0 && C <= 512 &&
       (reinterpret_cast<uintptr_t>(out) & 3u) == 0u) {
@@ -935,22 +1035,14 @@ void RunDmaAdd(const SubgraphAllocations& alloc, size_t op_idx,
     npu_ew_cfg_out(ad->output_multiplier, ad->output_shift);
 
     const int words = C >> 2;
-    const uintptr_t o_addr = reinterpret_cast<uintptr_t>(out);
-    const uintptr_t a0_addr = reinterpret_cast<uintptr_t>(in0);
-    const uintptr_t a1_addr = reinterpret_cast<uintptr_t>(in1);
-    const bool ov0 = (bcast_in != 0) && (o_addr != a0_addr) &&
-                     (o_addr < a0_addr + total_bytes) &&
-                     (a0_addr < o_addr + total_bytes);
-    const bool ov1 = (bcast_in != 1) && (o_addr != a1_addr) &&
-                     (o_addr < a1_addr + total_bytes) &&
-                     (a1_addr < o_addr + total_bytes);
     const bool can_async = !ov0 && !ov1;
 
     if (bcast_in == 0) {
       npu_ew_dma_ld(2, in0, words);
-      for (int r = 0; r < R; ++r) {
+      for (int ri = 0; ri < R; ++ri) {
+        const int r = rev_rows ? (R - 1 - ri) : ri;
         const size_t off = static_cast<size_t>(r) * static_cast<size_t>(C);
-        const int obuf = (can_async && (r & 1)) ? 0 : 4;
+        const int obuf = (can_async && (ri & 1)) ? 0 : 4;
         npu_ew_dma_ld(3, in1 + off, words);
         npu_ew_vec_op(0, obuf, 2, 3, 0, 0, false, words);
         if (can_async) {
@@ -962,9 +1054,10 @@ void RunDmaAdd(const SubgraphAllocations& alloc, size_t op_idx,
       if (can_async) npu_ew_wait_wb();
     } else if (bcast_in == 1) {
       npu_ew_dma_ld(3, in1, words);
-      for (int r = 0; r < R; ++r) {
+      for (int ri = 0; ri < R; ++ri) {
+        const int r = rev_rows ? (R - 1 - ri) : ri;
         const size_t off = static_cast<size_t>(r) * static_cast<size_t>(C);
-        const int obuf = (can_async && (r & 1)) ? 0 : 4;
+        const int obuf = (can_async && (ri & 1)) ? 0 : 4;
         npu_ew_dma_ld(2, in0 + off, words);
         npu_ew_vec_op(0, obuf, 2, 3, 0, 0, false, words);
         if (can_async) {
@@ -975,9 +1068,10 @@ void RunDmaAdd(const SubgraphAllocations& alloc, size_t op_idx,
       }
       if (can_async) npu_ew_wait_wb();
     } else {
-      for (int r = 0; r < R; ++r) {
+      for (int ri = 0; ri < R; ++ri) {
+        const int r = rev_rows ? (R - 1 - ri) : ri;
         const size_t off = static_cast<size_t>(r) * static_cast<size_t>(C);
-        const int obuf = (can_async && (r & 1)) ? 0 : 4;
+        const int obuf = (can_async && (ri & 1)) ? 0 : 4;
         npu_ew_dma_ld(2, in0 + off, words);
         npu_ew_dma_ld(3, in1 + off, words);
         npu_ew_vec_op(0, obuf, 2, 3, 0, 0, false, words);
@@ -990,25 +1084,37 @@ void RunDmaAdd(const SubgraphAllocations& alloc, size_t op_idx,
       if (can_async) npu_ew_wait_wb();
     }
     DmaTrackOnDmaWrite(out, total_bytes);
-    return;
+    return true;
   }
 #endif
   DmaTrackOnCpuRead(in0, in0_bytes);
   DmaTrackOnCpuRead(in1, in1_bytes);
   DmaTrackOnCpuWrite(out, total_bytes);
-  for (int r = 0; r < R; ++r) {
-    const int8_t* p0 = (bcast_in == 0) ? in0 : (in0 + r * C);
-    const int8_t* p1 = (bcast_in == 1) ? in1 : (in1 + r * C);
+  int8_t bcast_buf[512];
+  if (bcast_in == 0 && C <= 512) fast_memcpy(bcast_buf, in0, C);
+  if (bcast_in == 1 && C <= 512) fast_memcpy(bcast_buf, in1, C);
+  const bool need_row_copy = (ov0 || ov1) && C <= 512;
+  int8_t row_buf0[512];
+  int8_t row_buf1[512];
+  for (int ri = 0; ri < R; ++ri) {
+    const int r = rev_rows ? (R - 1 - ri) : ri;
+    const int8_t* p0 = (bcast_in == 0) ? bcast_buf : (in0 + r * C);
+    const int8_t* p1 = (bcast_in == 1) ? bcast_buf : (in1 + r * C);
+    if (need_row_copy) {
+      if (bcast_in != 0) { fast_memcpy(row_buf0, p0, C); p0 = row_buf0; }
+      if (bcast_in != 1) { fast_memcpy(row_buf1, p1, C); p1 = row_buf1; }
+    }
     int8_t* po = out + r * C;
     for (int c = 0; c < C; ++c) po[c] = EvalAddInt8(ad, p0[c], p1[c]);
   }
+  return true;
 }
 
 // Hardware DMA + 1-word/cycle Streaming Row-by-Row Bit-Exact LayerNorm.
-// Uses precomputed exact MEAN threshold LUTs + fused var->inv_std LUT (zero
-// soft-float ops in Invoke!) and on-chip vbuf[0..4] with async writeback.
-void RunFusedLayerNorm(const SubgraphAllocations& alloc, size_t base_op,
-                       bool row0_only, int ln_id) {
+// Uses precomputed exact MEAN threshold LUTs + fused var->inv_std LUT (with
+// exact Rsqrt domain check) and on-chip vbuf[0..4] with async writeback.
+TfLiteStatus RunFusedLayerNorm(const SubgraphAllocations& alloc, size_t base_op,
+                               bool row0_only, int ln_id) {
   const TfLiteNode& n_mean0 = alloc.node_and_registrations[base_op + 0].node;
   const TfLiteNode& n_sqd = alloc.node_and_registrations[base_op + 1].node;
   const TfLiteNode& n_mul5 = alloc.node_and_registrations[base_op + 5].node;
@@ -1044,6 +1150,11 @@ void RunFusedLayerNorm(const SubgraphAllocations& alloc, size_t base_op,
   int8_t* y_data = y_t->data.int8;
 
   const size_t total_bytes = static_cast<size_t>(R) * static_cast<size_t>(C);
+  const uintptr_t xa = reinterpret_cast<uintptr_t>(x_data);
+  const uintptr_t ya = reinterpret_cast<uintptr_t>(y_data);
+  const bool partial_ov =
+      (xa != ya) && (ya < xa + total_bytes) && (xa < ya + total_bytes);
+  const bool rev_rows = partial_ov && (ya > xa);
 
 #if defined(__riscv) && !defined(CFU_SOFTWARE_DEFINED)
   if ((C & 3) == 0 && C <= 512 &&
@@ -1057,15 +1168,13 @@ void RunFusedLayerNorm(const SubgraphAllocations& alloc, size_t base_op,
     }
 
     const int n4 = C >> 2;
-    const uintptr_t xa = reinterpret_cast<uintptr_t>(x_data);
-    const uintptr_t ya = reinterpret_cast<uintptr_t>(y_data);
-    const bool can_async =
-        (xa == ya) || !(ya < xa + total_bytes && xa < ya + total_bytes);
+    const bool can_async = !partial_ov;
     // Load gamma -> vbuf0 and beta -> vbuf1 ONCE per LayerNorm (const in DDR)
     npu_ew_dma_ld(0, gamma_data, n4);
     npu_ew_dma_ld(1, beta_data, n4);
 
-    for (int r = 0; r < R; ++r) {
+    for (int ri = 0; ri < R; ++ri) {
+      const int r = rev_rows ? (R - 1 - ri) : ri;
       const size_t off = static_cast<size_t>(r) * static_cast<size_t>(C);
 
       // 1) DMA load X[r] -> vbuf2 AND compute exact sum_x simultaneously
@@ -1083,9 +1192,14 @@ void RunFusedLayerNorm(const SubgraphAllocations& alloc, size_t base_op,
       const int32_t sum_sq =
           npu_ew_vec_op(3, 0, 2, 0, 2, mean_v, /*no_write=*/true, n4);
 
-      // 3) Exact MEAN2 + fused ADD(eps) + RSQRT lookup (zero soft-float!)
+      // 3) Exact MEAN2 + fused ADD(eps) + RSQRT lookup with domain check
       const int8_t var_v = EvalMeanFromThr(ln.m2_thr, sum_sq);
-      const int8_t inv_std = ln.var_to_inv_std[static_cast<uint8_t>(var_v)];
+      const uint8_t var_u = static_cast<uint8_t>(var_v);
+      if (__builtin_expect(!ln.var_valid[var_u], 0)) {
+        if (can_async) npu_ew_wait_wb();
+        return kTfLiteError;
+      }
+      const int8_t inv_std = ln.var_to_inv_std[var_u];
 
       // 4) MUL5: vbuf3 = inv_std * vbuf0(gamma)
       npu_ew_cfg_off(-mul5->input1_zero_point, -mul5->input2_zero_point,
@@ -1136,25 +1250,31 @@ void RunFusedLayerNorm(const SubgraphAllocations& alloc, size_t base_op,
     }
     if (can_async) npu_ew_wait_wb();
     DmaTrackOnDmaWrite(y_data, total_bytes);
-    return;
+    return kTfLiteOk;
   }
 #endif
 
   DmaTrackOnCpuRead(x_data, total_bytes);
   DmaTrackOnCpuWrite(y_data, total_bytes);
-  for (int r = 0; r < R; ++r) {
+  int8_t x_tmp[512];
+  for (int ri = 0; ri < R; ++ri) {
+    const int r = rev_rows ? (R - 1 - ri) : ri;
     const int8_t* x_row = x_data + r * C;
+    if (partial_ov && C <= 512) {
+      fast_memcpy(x_tmp, x_row, C);
+      x_row = x_tmp;
+    }
     int8_t* y_row = y_data + r * C;
     int32_t sum_x = 0;
     for (int i = 0; i < C; ++i) sum_x += x_row[i];
     const int8_t mean_v = EvalMeanFromThr(ln.m0_thr, sum_x);
     int32_t sum_sq = 0;
     const int32_t s2_sq = fast_mul_quant_le1(
-        (sqp->input2_offset + mean_v) << sqp->left_shift,
+        fast_lshift_i32(sqp->input2_offset + mean_v, sqp->left_shift),
         sqp->input2_multiplier, sqp->input2_shift);
     for (int i = 0; i < C; ++i) {
       const int32_t s1_sq = fast_mul_quant_le1(
-          (sqp->input1_offset + x_row[i]) << sqp->left_shift,
+          fast_lshift_i32(sqp->input1_offset + x_row[i], sqp->left_shift),
           sqp->input1_multiplier, sqp->input1_shift);
       const int32_t d = s1_sq - s2_sq;
       const int32_t q =
@@ -1164,7 +1284,9 @@ void RunFusedLayerNorm(const SubgraphAllocations& alloc, size_t base_op,
                               sqp->quantized_activation_max);
     }
     const int8_t var_v = EvalMeanFromThr(ln.m2_thr, sum_sq);
-    const int8_t inv_std = ln.var_to_inv_std[static_cast<uint8_t>(var_v)];
+    const uint8_t var_u = static_cast<uint8_t>(var_v);
+    if (!ln.var_valid[var_u]) return kTfLiteError;
+    const int8_t inv_std = ln.var_to_inv_std[var_u];
     for (int i = 0; i < C; ++i) {
       const int8_t sg = EvalMulInt8(mul5, inv_std, gamma_data[i]);
       const int8_t xg = EvalMulInt8(mul6, x_row[i], sg);
@@ -1173,11 +1295,13 @@ void RunFusedLayerNorm(const SubgraphAllocations& alloc, size_t base_op,
       y_row[i] = EvalAddInt8(ad9, xg, bmg);
     }
   }
+  return kTfLiteOk;
 }
 
 void AnalyzeSubgraph0(const Model* model, const SubGraph* subgraph,
                       const SubgraphAllocations& alloc) {
   g_opt_ready = false;
+  g_arena_verified = false;
   g_opt_seq_len = 0;
   g_ln_precomp_cnt = 0;
   g_sm_precomp_cnt = 0;
@@ -1198,6 +1322,13 @@ void AnalyzeSubgraph0(const Model* model, const SubGraph* subgraph,
     g_opt_aux_op[i] = -1;
     g_opt_aux_t0[i] = -1;
     g_opt_aux_t1[i] = -1;
+    g_opt_aux_t2[i] = -1;
+    g_opt_skip_op0[i] = -1;
+    g_opt_skip_op1[i] = -1;
+    g_opt_skip_op2[i] = -1;
+    g_opt_skip_op3[i] = -1;
+    g_opt_bmm_v_tr_op[i] = -1;
+    g_opt_bmm_v_rs_op[i] = -1;
     g_opt_aux_t2[i] = -1;
     g_opt_tr_d1[i] = 0;
     g_opt_tr_d2[i] = 0;
@@ -1465,12 +1596,30 @@ void AnalyzeSubgraph0(const Model* model, const SubGraph* subgraph,
               BuiltinOperator_SOFTMAX) {
         continue;
       }
-      const int ta1_out =
-          alloc.node_and_registrations[i + 1].node.outputs->data[0];
-      const int ta2_out =
-          alloc.node_and_registrations[i + 2].node.outputs->data[0];
+      const TfLiteNode& na1 = alloc.node_and_registrations[i + 1].node;
+      const TfLiteNode& na2 = alloc.node_and_registrations[i + 2].node;
+      if (na1.inputs == nullptr || na1.inputs->size != 2 ||
+          na2.inputs == nullptr || na2.inputs->size != 2) {
+        continue;
+      }
+      const int ta1_out = na1.outputs->data[0];
+      const int ta2_out = na2.outputs->data[0];
       const int tsm_out =
           alloc.node_and_registrations[i + 3].node.outputs->data[0];
+      const int a1_other =
+          (na1.inputs->data[0] == tm_out) ? na1.inputs->data[1]
+                                          : ((na1.inputs->data[1] == tm_out)
+                                                 ? na1.inputs->data[0]
+                                                 : -1);
+      const int a2_other =
+          (na2.inputs->data[0] == ta1_out) ? na2.inputs->data[1]
+                                           : ((na2.inputs->data[1] == ta1_out)
+                                                  ? na2.inputs->data[0]
+                                                  : -1);
+      if (!IsConstOrRowBroadcastTensor(subgraph, a1_other) ||
+          !IsConstOrRowBroadcastTensor(subgraph, a2_other)) {
+        continue;
+      }
       if (consumer_cnt[ta1_out] != 1 ||
           first_consumer[ta1_out] != static_cast<int>(i + 2) ||
           consumer_cnt[ta2_out] != 1 ||
@@ -1572,6 +1721,10 @@ void AnalyzeSubgraph0(const Model* model, const SubGraph* subgraph,
             g_opt_mode[bmm_op] = kOptDirectConstAttnV;
             g_opt_aux_t0[bmm_op] = static_cast<int16_t>(v_raw_t);
             g_opt_aux_t1[bmm_op] = static_cast<int16_t>(trs_out);
+            g_opt_skip_op0[bmm_op] = static_cast<int16_t>(rs_v_op);
+            g_opt_skip_op1[bmm_op] = static_cast<int16_t>(tr_v_op);
+            g_opt_skip_op2[bmm_op] = static_cast<int16_t>(tr_op);
+            g_opt_skip_op3[bmm_op] = static_cast<int16_t>(rs_op);
           }
         }
       }
@@ -1754,6 +1907,14 @@ void AnalyzeSubgraph0(const Model* model, const SubGraph* subgraph,
       continue;
     }
     if (GetSqDiffArithmeticParams(&n1) == nullptr) continue;
+    if (!IsMeanLastAxis(model, subgraph, n0) ||
+        !IsMeanLastAxis(model, subgraph, n2)) {
+      continue;
+    }
+    if (!IsConst1DInt8OfSize(model, subgraph, n5.inputs->data[1], 512) ||
+        !IsConst1DInt8OfSize(model, subgraph, n8.inputs->data[0], 512)) {
+      continue;
+    }
     if (g_ln_precomp_cnt >= kMaxPrecompLN) continue;
     const int eps_t_idx = n3.inputs->data[1];
     int8_t eps_val = 0;
@@ -1763,6 +1924,7 @@ void AnalyzeSubgraph0(const Model* model, const SubGraph* subgraph,
     const OpDataReduce* m2 = static_cast<const OpDataReduce*>(n2.user_data);
     const OpDataAdd* ad3 = static_cast<const OpDataAdd*>(n3.user_data);
     if (m0 == nullptr || m2 == nullptr || ad3 == nullptr) continue;
+    const int32_t rsqrt_in_off = GetRsqrtInputOffset(&n4);
 
     const int ln_id = g_ln_precomp_cnt++;
     LnPrecomp& lnp = g_ln_precomp[ln_id];
@@ -1770,7 +1932,9 @@ void AnalyzeSubgraph0(const Model* model, const SubGraph* subgraph,
     BuildMeanExactThr(lnp.m2_thr, m2, 512);
     for (int u = 0; u < 256; ++u) {
       const int8_t ve = EvalAddInt8(ad3, static_cast<int8_t>(u), eps_val);
-      lnp.var_to_inv_std[u] = EvalRsqrtInt8Fast(&n4, ve);
+      const bool ok = (static_cast<int32_t>(ve) >= rsqrt_in_off);
+      lnp.var_valid[u] = ok;
+      lnp.var_to_inv_std[u] = ok ? EvalRsqrtInt8Fast(&n4, ve) : 0;
     }
 
     g_opt_mode[i] = is_row0 ? kOptFusedLNRow0 : kOptFusedLN;
@@ -1907,7 +2071,15 @@ void AnalyzeSubgraph0(const Model* model, const SubGraph* subgraph,
             nb.inputs != nullptr && nb.inputs->size == 2 &&
             nb.inputs->data[1] == out_t) {
           g_opt_mode[i] = kOptSkip;
+          g_opt_aux_t0[i] = static_cast<int16_t>(src_t);
+          g_opt_aux_t1[i] = static_cast<int16_t>(dst_t);
+          g_opt_aux_t2[i] = static_cast<int16_t>(mid_t);
+          g_opt_tr_d1[i] = static_cast<int16_t>(D1);
+          g_opt_tr_d2[i] = static_cast<int16_t>(D2);
+          g_opt_tr_d3[i] = static_cast<int16_t>(D3);
           g_opt_aux_t0[c_bmm] = static_cast<int16_t>(src_t);
+          g_opt_bmm_v_tr_op[c_bmm] = static_cast<int16_t>(i);
+          g_opt_bmm_v_rs_op[c_bmm] = static_cast<int16_t>(p_rs);
           continue;
         }
       }
@@ -1949,6 +2121,151 @@ void AnalyzeSubgraph0(const Model* model, const SubGraph* subgraph,
 
   g_opt_num_ops = num_ops;
   g_opt_ready = true;
+}
+
+bool RangesOverlap(uintptr_t s0, size_t len0, uintptr_t s1, size_t len1) {
+  if (len0 == 0 || len1 == 0) return false;
+  return (s0 < s1 + len1) && (s1 < s0 + len0);
+}
+
+// Verify once after FinishModelAllocation() that no extended-lifetime shortcut
+// reads a tensor whose arena buffer is overwritten by an intermediate op, nor
+// writes an early output whose buffer is still live in an intermediate op.
+void VerifyArenaLivenessOnce(const SubgraphAllocations& alloc) {
+  g_arena_verified = true;
+  const size_t n = g_opt_num_ops;
+
+  auto is_written_between = [&](size_t op_lo, size_t op_hi, uintptr_t base,
+                                size_t bytes) -> bool {
+    for (size_t k = op_lo + 1; k < op_hi; ++k) {
+      if (g_opt_mode[k] == kOptSkip) continue;
+      const TfLiteNode& nd = alloc.node_and_registrations[k].node;
+      if (nd.outputs == nullptr) continue;
+      for (int o = 0; o < nd.outputs->size; ++o) {
+        const int ot = nd.outputs->data[o];
+        if (ot < 0) continue;
+        const TfLiteEvalTensor* et = &alloc.tensors[ot];
+        size_t ob = 0;
+        if (et->data.raw != nullptr &&
+            TfLiteEvalTensorByteLength(et, &ob) == kTfLiteOk &&
+            RangesOverlap(base, bytes, reinterpret_cast<uintptr_t>(et->data.raw),
+                          ob)) {
+          return true;
+        }
+      }
+      if (g_opt_mode[k] == kOptFusedLN || g_opt_mode[k] == kOptFusedLNRow0) {
+        const TfLiteNode& ln_out = alloc.node_and_registrations[k + 9].node;
+        const int ot = ln_out.outputs->data[0];
+        const TfLiteEvalTensor* et = &alloc.tensors[ot];
+        size_t ob = 0;
+        if (et->data.raw != nullptr &&
+            TfLiteEvalTensorByteLength(et, &ob) == kTfLiteOk &&
+            RangesOverlap(base, bytes, reinterpret_cast<uintptr_t>(et->data.raw),
+                          ob)) {
+          return true;
+        }
+      } else if (g_opt_mode[k] == kOptDirectConstAttnV) {
+        const TfLiteEvalTensor* et = &alloc.tensors[g_opt_aux_t1[k]];
+        if (et->data.raw != nullptr &&
+            RangesOverlap(base, bytes, reinterpret_cast<uintptr_t>(et->data.raw),
+                          512)) {
+          return true;
+        }
+      } else if (g_opt_mode[k] == kOptDmaTrans4D) {
+        const TfLiteEvalTensor* et = &alloc.tensors[g_opt_aux_t1[k]];
+        size_t ob = 0;
+        if (et->data.raw != nullptr &&
+            TfLiteEvalTensorByteLength(et, &ob) == kTfLiteOk &&
+            RangesOverlap(base, bytes, reinterpret_cast<uintptr_t>(et->data.raw),
+                          ob)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  auto is_accessed_between = [&](size_t op_lo, size_t op_hi, uintptr_t base,
+                                 size_t bytes) -> bool {
+    if (is_written_between(op_lo, op_hi, base, bytes)) return true;
+    for (size_t k = op_lo + 1; k < op_hi; ++k) {
+      if (g_opt_mode[k] == kOptSkip) continue;
+      const TfLiteNode& nd = alloc.node_and_registrations[k].node;
+      if (nd.inputs == nullptr) continue;
+      for (int in_i = 0; in_i < nd.inputs->size; ++in_i) {
+        const int it = nd.inputs->data[in_i];
+        if (it < 0) continue;
+        const TfLiteEvalTensor* et = &alloc.tensors[it];
+        size_t ib = 0;
+        if (et->data.raw != nullptr &&
+            TfLiteEvalTensorByteLength(et, &ib) == kTfLiteOk &&
+            RangesOverlap(base, bytes, reinterpret_cast<uintptr_t>(et->data.raw),
+                          ib)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  for (size_t i = 0; i < n; ++i) {
+    if (g_opt_mode[i] == kOptDirectConstAttnV) {
+      const int rs_v_op = g_opt_skip_op0[i];
+      const int tr_v_op = g_opt_skip_op1[i];
+      const int tr_op = g_opt_skip_op2[i];
+      const int rs_op = g_opt_skip_op3[i];
+      const TfLiteEvalTensor* vin = &alloc.tensors[g_opt_aux_t0[i]];
+      const TfLiteEvalTensor* vout = &alloc.tensors[g_opt_aux_t1[i]];
+      size_t vin_bytes = 0;
+      bool bad = (vin->data.raw == nullptr || vout->data.raw == nullptr ||
+                  TfLiteEvalTensorByteLength(vin, &vin_bytes) != kTfLiteOk);
+      if (!bad && rs_v_op >= 0 && static_cast<size_t>(rs_v_op) < i) {
+        if (is_written_between(static_cast<size_t>(rs_v_op), i,
+                               reinterpret_cast<uintptr_t>(vin->data.raw),
+                               vin_bytes)) {
+          bad = true;
+        }
+      }
+      if (!bad && rs_op >= 0 && static_cast<size_t>(rs_op) > i) {
+        if (is_accessed_between(i, static_cast<size_t>(rs_op),
+                                reinterpret_cast<uintptr_t>(vout->data.raw),
+                                512)) {
+          bad = true;
+        }
+      }
+      if (bad) {
+        g_opt_mode[i] = kOptConstAttnBmm;
+        if (rs_v_op >= 0) g_opt_mode[rs_v_op] = kOptNormal;
+        if (tr_v_op >= 0) g_opt_mode[tr_v_op] = kOptNormal;
+        if (tr_op >= 0) g_opt_mode[tr_op] = kOptRow0Only;
+        if (rs_op >= 0) g_opt_mode[rs_op] = kOptRow0Only;
+      }
+    }
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    if (g_opt_mode[i] == kOptNormal && g_opt_bmm_v_tr_op[i] >= 0 &&
+        g_opt_aux_t0[i] >= 0) {
+      const int tr_v_op = g_opt_bmm_v_tr_op[i];
+      const int rs_v_op = g_opt_bmm_v_rs_op[i];
+      const TfLiteEvalTensor* vin = &alloc.tensors[g_opt_aux_t0[i]];
+      size_t vin_bytes = 0;
+      bool bad = (vin->data.raw == nullptr ||
+                  TfLiteEvalTensorByteLength(vin, &vin_bytes) != kTfLiteOk);
+      if (!bad && rs_v_op >= 0 && static_cast<size_t>(rs_v_op) < i) {
+        if (is_written_between(static_cast<size_t>(rs_v_op), i,
+                               reinterpret_cast<uintptr_t>(vin->data.raw),
+                               vin_bytes)) {
+          bad = true;
+        }
+      }
+      if (bad) {
+        g_opt_mode[tr_v_op] = kOptDmaTrans4D;
+        g_opt_aux_t0[i] = -1;
+        g_opt_bmm_v_tr_op[i] = -1;
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -2071,6 +2388,9 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
   uint32_t operators_size = NumSubgraphOperators(model_, subgraph_idx);
   const bool use_opt =
       (subgraph_idx == 0) && g_opt_ready && (operators_size == g_opt_num_ops);
+  if (use_opt && !g_arena_verified) {
+    VerifyArenaLivenessOnce(subgraph_allocations_[subgraph_idx]);
+  }
   const int seq_S = g_opt_seq_len;
   DmaTrackReset();
 
@@ -2120,8 +2440,10 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
       continue;
     }
     if (mode == kOptFusedLN || mode == kOptFusedLNRow0) {
-      RunFusedLayerNorm(subgraph_allocations_[subgraph_idx], i,
-                        mode == kOptFusedLNRow0, g_opt_aux_t0[i]);
+      TfLiteStatus ln_st =
+          RunFusedLayerNorm(subgraph_allocations_[subgraph_idx], i,
+                            mode == kOptFusedLNRow0, g_opt_aux_t0[i]);
+      if (ln_st != kTfLiteOk) return ln_st;
       continue;
     }
     if (mode == kOptDmaAdd || mode == kOptDmaAddRow0 ||
@@ -2129,9 +2451,10 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
       const int bcast = (mode == kOptDmaAddBcast0)
                             ? 0
                             : ((mode == kOptDmaAddBcast1) ? 1 : -1);
-      RunDmaAdd(subgraph_allocations_[subgraph_idx], i,
-                mode == kOptDmaAddRow0, bcast);
-      continue;
+      if (RunDmaAdd(subgraph_allocations_[subgraph_idx], i,
+                    mode == kOptDmaAddRow0, bcast)) {
+        continue;
+      }
     }
     if (mode == kOptDirectConstAttnV) {
       RunDirectConstAttnV(subgraph_allocations_[subgraph_idx], i,
@@ -2164,6 +2487,7 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
     g_npu_skip_a_clean = 0;
     g_npu_skip_b_clean = 0;
     g_npu_skip_c_flush = 0;
+    g_npu_last_dma_write = 0;
     g_npu_bmm_rhs_vraw = nullptr;
 
     switch (mode) {
@@ -2199,13 +2523,21 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
     bool bmm_pure_dma_in = false;
     if (is_fc) {
       const int in0_idx = node->inputs->data[0];
+      const int flt_idx = node->inputs->data[1];
       const int out_idx = node->outputs->data[0];
       const TfLiteEvalTensor* in0_t =
           &subgraph_allocations_[subgraph_idx].tensors[in0_idx];
+      const TfLiteEvalTensor* flt_t =
+          &subgraph_allocations_[subgraph_idx].tensors[flt_idx];
       TfLiteEvalTensor* out_t =
           &subgraph_allocations_[subgraph_idx].tensors[out_idx];
       size_t in_bytes = 0, out_bytes = 0;
+      const int accum_depth =
+          (flt_t->dims != nullptr && flt_t->dims->size >= 2)
+              ? flt_t->dims->data[flt_t->dims->size - 1]
+              : 0;
       if (in0_t->type == kTfLiteInt8 && out_t->type == kTfLiteInt8 &&
+          accum_depth > 0 && accum_depth <= 2048 &&
           TfLiteEvalTensorByteLength(in0_t, &in_bytes) == kTfLiteOk &&
           TfLiteEvalTensorByteLength(out_t, &out_bytes) == kTfLiteOk) {
         size_t eff_in = in_bytes;
@@ -2281,7 +2613,9 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
     g_npu_bmm_rhs_vraw = nullptr;
 
     // Update DMA coherence tracker conservatively after every op
-    if (fc_dma_out_valid) {
+    const bool hw_dma_wrote = (g_npu_last_dma_write != 0);
+    g_npu_last_dma_write = 0;
+    if (fc_dma_out_valid && hw_dma_wrote) {
       DmaTrackOnDmaWrite(fc_out_ptr, fc_out_bytes);
       const int in0_idx = node->inputs->data[0];
       const TfLiteEvalTensor* in0_t =
@@ -2291,7 +2625,7 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
           TfLiteEvalTensorByteLength(in0_t, &in_bytes) == kTfLiteOk) {
         DmaTrackRecordClean(in0_t->data.raw, in_bytes);
       }
-    } else if (is_bmm) {
+    } else if (is_bmm && hw_dma_wrote) {
       if (!bmm_pure_dma_in && node->inputs != nullptr) {
         for (int k = 0; k < node->inputs->size; ++k) {
           const int tid = node->inputs->data[k];

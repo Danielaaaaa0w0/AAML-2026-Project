@@ -19,6 +19,10 @@ static inline int32_t fast_rdbpot(int32_t x, int exponent) {
   return (x >> exponent) + (remainder > threshold ? 1 : 0);
 }
 
+static inline int32_t fast_lshift_i32(int32_t x, int shift) {
+  return static_cast<int32_t>(static_cast<uint32_t>(x) << shift);
+}
+
 static inline int32_t fast_mul_quant_le1(int32_t x, int32_t mult, int shift) {
   return fast_rdbpot(fast_srdhm_pos_b(x, mult), -shift);
 }

@@ -243,12 +243,12 @@ void EvalQuantizedSquaredDifference(TfLiteContext* context, TfLiteNode* node,
       int32_t s2[256];
       for (int u = 0; u < 256; ++u) {
         const int8_t v = static_cast<int8_t>(u);
-        s1[u] = fast_mul_quant_le1((params.input1_offset + v) << lshift,
-                                   params.input1_multiplier,
-                                   params.input1_shift);
-        s2[u] = fast_mul_quant_le1((params.input2_offset + v) << lshift,
-                                   params.input2_multiplier,
-                                   params.input2_shift);
+        s1[u] = fast_mul_quant_le1(
+            fast_lshift_i32(params.input1_offset + v, lshift),
+            params.input1_multiplier, params.input1_shift);
+        s2[u] = fast_mul_quant_le1(
+            fast_lshift_i32(params.input2_offset + v, lshift),
+            params.input2_multiplier, params.input2_shift);
       }
       const int32_t out_mult = params.output_multiplier;
       const int rshift = -params.output_shift;

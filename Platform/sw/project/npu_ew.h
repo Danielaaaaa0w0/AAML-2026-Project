@@ -13,6 +13,7 @@ extern volatile int g_npu_broadcast_row0;
 extern volatile int g_npu_skip_a_clean;
 extern volatile int g_npu_skip_b_clean;
 extern volatile int g_npu_skip_c_flush;
+extern volatile int g_npu_last_dma_write;
 extern const int8_t* g_npu_bmm_rhs_vraw;
 
 static inline int npu_eff_rows(int total_rows) {

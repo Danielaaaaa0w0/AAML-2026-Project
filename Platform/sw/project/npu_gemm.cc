@@ -15,6 +15,7 @@ volatile int g_npu_broadcast_row0 = 0;
 volatile int g_npu_skip_a_clean = 0;
 volatile int g_npu_skip_b_clean = 0;
 volatile int g_npu_skip_c_flush = 0;
+volatile int g_npu_last_dma_write = 0;
 const int8_t* g_npu_bmm_rhs_vraw = nullptr;
 
 namespace {
@@ -208,4 +209,5 @@ void npu_gemm_int8(
       }
     }
   }
+  g_npu_last_dma_write = 1;
 }

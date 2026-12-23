@@ -454,4 +454,11 @@ int8_t EvalRsqrtInt8Fast(const TfLiteNode* node, int8_t v) {
       nullptr, const_cast<TfLiteNode*>(node), v);
 }
 
+int32_t GetRsqrtInputOffset(const TfLiteNode* node) {
+  const auto* op_data =
+      static_cast<const ops::micro::elementwise::OpDataAbsRsqrt*>(
+          node->user_data);
+  return op_data->input_offset;
+}
+
 }  // namespace tflite
