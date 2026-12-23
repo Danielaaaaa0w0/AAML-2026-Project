@@ -75,7 +75,7 @@ module dcache_pro(
 	reg dty_i;
 	wire dty_0,dty_1;
     reg [17:0]cache_tag_i;
-    reg [8:0]cache_idx_i;
+    (* max_fanout = 48 *) reg [8:0]cache_idx_i;
     reg [2:0]cache_ofs_i; 
 	reg [3:0]cache_mask;
     reg [31:0]cache_cpu_data_i;
@@ -136,7 +136,8 @@ module dcache_pro(
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
 
-    reg [3:0]cs, ns;
+    (* max_fanout = 32 *) reg [3:0]cs;
+    reg [3:0]ns;
 
 	// fence.i whole-cache writeback walk state
 	reg [8:0]walk_idx;

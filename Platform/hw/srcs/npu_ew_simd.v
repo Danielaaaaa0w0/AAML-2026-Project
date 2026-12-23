@@ -56,38 +56,61 @@ module npu_ew_lane (
         end
     end
 
-    // Stage 2: Input SRDHM + RoundingDivideByPOT
+    // Stage 2a: Input left-shift + SRDHM
+    reg               v2a;
+    reg [1:0]         op2a;
+    reg signed [31:0] rdhm1_s2a, rdhm2_s2a;
+    reg signed [31:0] mul_s2a;
+
+    wire signed [63:0] ab1_64  = {{22{p1_s1[41]}}, p1_s1} <<< lshift_i;
+    wire signed [63:0] ab1_rnd = ab1_64 + 64'sd1073741824;
+    wire signed [31:0] rdhm1_w = ab1_rnd[62:31];
+
+    wire signed [63:0] ab2_64  = {{22{p2_s1[41]}}, p2_s1} <<< lshift_i;
+    wire signed [63:0] ab2_rnd = ab2_64 + 64'sd1073741824;
+    wire signed [31:0] rdhm2_w = ab2_rnd[62:31];
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            v2a <= 1'b0; op2a <= 2'd0;
+            rdhm1_s2a <= 32'sd0; rdhm2_s2a <= 32'sd0; mul_s2a <= 32'sd0;
+        end else begin
+            v2a <= v1;
+            if (v1) begin
+                op2a      <= op1;
+                rdhm1_s2a <= rdhm1_w;
+                rdhm2_s2a <= rdhm2_w;
+                mul_s2a   <= {{12{mul_s1[19]}}, mul_s1} <<< out_lshift_i;
+            end
+        end
+    end
+
+    // Stage 2b: Input RoundingDivideByPOT
     reg               v2;
     reg [1:0]         op2;
     reg signed [31:0] sc1_s2, sc2_s2, mul_s2;
 
-    wire signed [63:0] ab1_64  = {{22{p1_s1[41]}}, p1_s1} <<< lshift_i;
-    wire signed [63:0] ab1_rnd = ab1_64 + 64'sd1073741824;
-    wire signed [31:0] rdhm1   = ab1_rnd[62:31];
     wire [31:0]        rmask1  = (32'd1 << in1_rshift_i) - 32'd1;
-    wire [31:0]        rem1    = rdhm1 & rmask1;
-    wire [31:0]        thr1    = (rmask1 >> 1) + {31'd0, rdhm1[31]};
-    wire signed [31:0] sc1_w   = (rdhm1 >>> in1_rshift_i) + ((rem1 > thr1) ? 32'sd1 : 32'sd0);
+    wire [31:0]        rem1    = rdhm1_s2a & rmask1;
+    wire [31:0]        thr1    = (rmask1 >> 1) + {31'd0, rdhm1_s2a[31]};
+    wire signed [31:0] sc1_w   = (rdhm1_s2a >>> in1_rshift_i) + ((rem1 > thr1) ? 32'sd1 : 32'sd0);
 
-    wire signed [63:0] ab2_64  = {{22{p2_s1[41]}}, p2_s1} <<< lshift_i;
-    wire signed [63:0] ab2_rnd = ab2_64 + 64'sd1073741824;
-    wire signed [31:0] rdhm2   = ab2_rnd[62:31];
     wire [31:0]        rmask2  = (32'd1 << in2_rshift_i) - 32'd1;
-    wire [31:0]        rem2    = rdhm2 & rmask2;
-    wire [31:0]        thr2    = (rmask2 >> 1) + {31'd0, rdhm2[31]};
-    wire signed [31:0] sc2_w   = (rdhm2 >>> in2_rshift_i) + ((rem2 > thr2) ? 32'sd1 : 32'sd0);
+    wire [31:0]        rem2    = rdhm2_s2a & rmask2;
+    wire [31:0]        thr2    = (rmask2 >> 1) + {31'd0, rdhm2_s2a[31]};
+    wire signed [31:0] sc2_w   = (rdhm2_s2a >>> in2_rshift_i) + ((rem2 > thr2) ? 32'sd1 : 32'sd0);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             v2 <= 1'b0; op2 <= 2'd0;
             sc1_s2 <= 32'sd0; sc2_s2 <= 32'sd0; mul_s2 <= 32'sd0;
         end else begin
-            v2 <= v1;
-            if (v1) begin
-                op2    <= op1;
+            v2 <= v2a;
+            if (v2a) begin
+                op2    <= op2a;
                 sc1_s2 <= sc1_w;
                 sc2_s2 <= sc2_w;
-                mul_s2 <= {{12{mul_s1[19]}}, mul_s1} <<< out_lshift_i;
+                mul_s2 <= mul_s2a;
             end
         end
     end

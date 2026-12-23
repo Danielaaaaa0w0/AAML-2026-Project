@@ -602,7 +602,51 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
     // TODO(b/154760341): Constant tensors should already be transposed, but
     // we transpose once if necessary for now.
     if (!(op_data->rhs_is_constant_tensor && op_data->rhs_is_transposed)) {
-      if (g_npu_active_rows > 0 && g_npu_seq_len > 0 &&
+      if (g_npu_bmm_rhs_vraw != nullptr && lhs->type == kTfLiteInt8 &&
+          orig_rhs_shape.DimensionsCount() == 4) {
+        // Direct single-pass V_raw[S, H*D] -> rhs_transposed[H, D, S]
+        // (eliminates redundant RESHAPE + 4D TRANSPOSE(0,2,1,3) before BMM).
+        const int H = orig_rhs_shape.Dims(0) * orig_rhs_shape.Dims(1);
+        const int S = orig_rhs_shape.Dims(2);
+        const int D = orig_rhs_shape.Dims(3);
+        const int C = H * D;
+        const int8_t* src = g_npu_bmm_rhs_vraw;
+        int8_t* dst = tflite::micro::GetTensorData<int8_t>(rhs_tensor);
+        if ((C & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+          const int cw = C >> 2;
+          const uint32_t* sw = reinterpret_cast<const uint32_t*>(src);
+          for (int r0 = 0; r0 < S; r0 += 8) {
+            const int r_end = (r0 + 8 < S) ? (r0 + 8) : S;
+            for (int w0 = 0; w0 < cw; w0 += 4) {
+              const int w_end = (w0 + 4 < cw) ? (w0 + 4) : cw;
+              for (int r = r0; r < r_end; ++r) {
+                const uint32_t* sr = sw + r * cw;
+                for (int w = w0; w < w_end; ++w) {
+                  const uint32_t v = sr[w];
+                  const int c = w << 2;
+                  dst[c * S + r] = static_cast<int8_t>(v);
+                  dst[(c + 1) * S + r] = static_cast<int8_t>(v >> 8);
+                  dst[(c + 2) * S + r] = static_cast<int8_t>(v >> 16);
+                  dst[(c + 3) * S + r] = static_cast<int8_t>(v >> 24);
+                }
+              }
+            }
+          }
+        } else {
+          for (int r0 = 0; r0 < S; r0 += 8) {
+            const int r_end = (r0 + 8 < S) ? (r0 + 8) : S;
+            for (int c0 = 0; c0 < C; c0 += 8) {
+              const int c_end = (c0 + 8 < C) ? (c0 + 8) : C;
+              for (int r = r0; r < r_end; ++r) {
+                const int8_t* srow = src + r * C;
+                for (int c = c0; c < c_end; ++c) {
+                  dst[c * S + r] = srow[c];
+                }
+              }
+            }
+          }
+        }
+      } else if (g_npu_active_rows > 0 && g_npu_seq_len > 0 &&
           lhs->type == kTfLiteInt8 && orig_rhs_shape.DimensionsCount() == 4 &&
           orig_rhs_shape.Dims(2) == g_npu_seq_len &&
           g_npu_active_rows < orig_rhs_shape.Dims(2)) {

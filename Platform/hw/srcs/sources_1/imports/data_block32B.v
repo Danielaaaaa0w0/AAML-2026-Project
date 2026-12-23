@@ -40,19 +40,19 @@ module data_block32B(
     reg [31:0] data_i[0:7];
     
     // write policy //
+    // data_i only depends on slow FSM mem_wr (not timing-critical cpu_wr),
+    // reducing cpu_wr fanout by ~10x (from ~320 loads to 32 WEA bits).
     integer i;
     always@(*)begin
         for(i = 0; i < 8 ; i = i + 1)begin
-            if(cpu_wr)begin
-                wea[i] = word_ena[i] ? mask : 0;
-                data_i[i] = word_ena[i] ? cpu_data_i : 0; end
-            else if(mem_wr)begin
+            data_i[i] = mem_wr ? mem_data_i[i*32 + 31 -: 32] : cpu_data_i;
+            if(cpu_wr)
+                wea[i] = word_ena[i] ? mask : 4'b0000;
+            else if(mem_wr)
                 wea[i] = 4'hf;
-                data_i[i] = mem_data_i[i*32 + 31 -: 32]; end
-            else begin
-            wea[i] = 4'b0000;
-            data_i[i] = 32'h00000000; end
-        end 
+            else
+                wea[i] = 4'b0000;
+        end
     end    
 
     genvar j;

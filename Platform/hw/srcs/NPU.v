@@ -1,23 +1,24 @@
 `timescale 1ns / 1ps
 
 // =============================================================================
-// BERT-Medium INT8 GEMM + Elementwise SIMD NPU (v2-B)
+// BERT-Medium INT8 GEMM + Elementwise SIMD NPU (v5)
 //   - GEMM Engine (funct3 == 6):
 //       * 64-row x 4-K-lane (= 256 INT8 MACs/cycle) dual-packed DSP48E1 array
-//       * 64-bank A_BUF (64 x 512x32b = 128 KB, 64 BRAM18 = 32 BRAM36)
+//       * 64-bank A_BUF (64 x 1024x32b = 256 KB, 64 BRAM36) + contiguous LOAD_A
+//       * 2-deep pipelined AXI4 Read DMA (AR issued ahead of R)
 //       * Ping-pong double-buffered B_BUF (overlaps AXI prefetch with compute)
 //       * 6-stage pipelined bit-exact TFLM double-rounding requantizer
-//       * 16 KB C_OUT_BUF with byte-accurate unaligned AXI4 burst writeback
-//   - Elementwise 4-Lane SIMD Engine (funct3 == 5):
-//       * funct7 == 0: EW_CFG_OFF  rs1={off2[15:0], off1[15:0]},
-//                                  rs2={act_max[7:0], act_min[7:0], out_off[15:0]}
-//       * funct7 == 1: EW_CFG_IN1  rs1=in1_mult, rs2={lshift[15:0], in1_rshift[15:0]}
-//       * funct7 == 2: EW_CFG_IN2  rs1=in2_mult, rs2=in2_rshift[15:0]
-//       * funct7 == 3: EW_CFG_OUT  rs1=out_mult, rs2=out_shift (signed)
-//       * funct7 == 4: EW_ADD4     rs1=a4, rs2=b4 -> 4x bit-exact int8 Add
-//       * funct7 == 5: EW_SUB4     rs1=a4, rs2=b4 -> 4x bit-exact int8 Sub
-//       * funct7 == 6: EW_MUL4     rs1=a4, rs2=b4 -> 4x bit-exact int8 Mul
-//       * funct7 == 7: EW_SQDIFF4  rs1=a4, rs2=b4 -> 4x bit-exact int8 SqDiff
+//       * Double-buffered C_OUT_BUF (2 x 16 KB = 4 BRAM36) + independent
+//         4-outstanding pipelined AXI4 Writeback FSM (RUN_ASYNC_STORE / WAIT_WB)
+//   - Elementwise 4-Lane SIMD & Streaming DMA Engine (funct3 == 5):
+//       * funct7 ==  0..7: EW_CFG_* & scalar 4-lane EW_ADD4/SUB4/MUL4/SQDIFF4
+//       * funct7 ==  8: EW_DMA_LD       (burst load -> vbuf[id] + exact sum)
+//       * funct7 ==  9: EW_DMA_ST       (blocking burst store from vbuf[id])
+//       * funct7 == 10: EW_VEC_OP       (1 word/cyc streaming SIMD + exact sum)
+//       * funct7 == 11: EW_COL_SUM      (wire-speed 512-ch int16 column sum)
+//       * funct7 == 12: EW_CSUM_RD      (read pair of int16 column sums)
+//       * funct7 == 13: EW_DMA_ST_ASYNC (non-blocking overlapped vbuf store)
+//       * funct7 == 14: EW_WAIT_WB      (wait for all async writebacks + BVALID)
 //   - Legacy scalar test (funct3 == 0): NPU_out = rs1 + rs2 + funct7
 // =============================================================================
 module NPU (
@@ -212,26 +213,28 @@ module NPU (
         if (bias_re) bias_q <= bias_buf[bias_raddr];
     end
 
-    // C_OUT_BUF: 4 byte-lane banks x 4096x8-bit (2 BRAM36 = 16 KB)
-    (* ram_style = "block" *) reg [7:0] c_buf0 [0:4095];
-    (* ram_style = "block" *) reg [7:0] c_buf1 [0:4095];
-    (* ram_style = "block" *) reg [7:0] c_buf2 [0:4095];
-    (* ram_style = "block" *) reg [7:0] c_buf3 [0:4095];
+    // Double-Buffered C_OUT_BUF: 4 byte-lane banks x 8192x8-bit (4 BRAM36 = 2 x 16 KB)
+    // Upper address bit selects ping-pong bank: c_comp_buf (write) vs wb_c_buf (read).
+    (* ram_style = "block" *) reg [7:0] c_buf0 [0:8191];
+    (* ram_style = "block" *) reg [7:0] c_buf1 [0:8191];
+    (* ram_style = "block" *) reg [7:0] c_buf2 [0:8191];
+    (* ram_style = "block" *) reg [7:0] c_buf3 [0:8191];
+    reg         c_comp_buf;
     wire        req_out_valid;
     wire [11:0] req_out_waddr;
     wire [1:0]  req_out_lane;
     wire signed [7:0] req_out_byte;
     reg         c_re;
-    reg  [11:0] c_raddr;
+    reg  [12:0] c_raddr;
     reg  [31:0] c_rdata;
 
     always @(posedge clk) begin
         if (req_out_valid) begin
             case (req_out_lane)
-                2'd0: c_buf0[req_out_waddr] <= req_out_byte;
-                2'd1: c_buf1[req_out_waddr] <= req_out_byte;
-                2'd2: c_buf2[req_out_waddr] <= req_out_byte;
-                2'd3: c_buf3[req_out_waddr] <= req_out_byte;
+                2'd0: c_buf0[{c_comp_buf, req_out_waddr}] <= req_out_byte;
+                2'd1: c_buf1[{c_comp_buf, req_out_waddr}] <= req_out_byte;
+                2'd2: c_buf2[{c_comp_buf, req_out_waddr}] <= req_out_byte;
+                2'd3: c_buf3[{c_comp_buf, req_out_waddr}] <= req_out_byte;
             endcase
         end
         if (c_re) begin
@@ -239,7 +242,8 @@ module NPU (
         end
     end
 
-    // VBUF[0..4]: 5 x 128x32-bit (512B each = 2.5 KB) for 1-word/cycle streaming EW & LayerNorm
+    // VBUF[0..4]: 5 x 128x32-bit (5 BRAM18) with per-bank read mux so async
+    // writeback on vbuf[wb_vbuf_id] runs in parallel with SIMD reads on other vbufs!
     (* ram_style = "block" *) reg [31:0] vbuf0 [0:127];
     (* ram_style = "block" *) reg [31:0] vbuf1 [0:127];
     (* ram_style = "block" *) reg [31:0] vbuf2 [0:127];
@@ -248,8 +252,8 @@ module NPU (
     reg  [4:0]  vbuf_we;
     reg  [6:0]  vbuf_waddr;
     reg  [31:0] vbuf_wdata;
-    reg         vbuf_re;
-    reg  [6:0]  vbuf_raddr;
+    reg  [4:0]  vbuf_re_b;
+    reg  [6:0]  vbuf_raddr0, vbuf_raddr1, vbuf_raddr2, vbuf_raddr3, vbuf_raddr4;
     reg  [31:0] vbuf_q0, vbuf_q1, vbuf_q2, vbuf_q3, vbuf_q4;
 
     always @(posedge clk) begin
@@ -258,13 +262,25 @@ module NPU (
         if (vbuf_we[2]) vbuf2[vbuf_waddr] <= vbuf_wdata;
         if (vbuf_we[3]) vbuf3[vbuf_waddr] <= vbuf_wdata;
         if (vbuf_we[4]) vbuf4[vbuf_waddr] <= vbuf_wdata;
-        if (vbuf_re) begin
-            vbuf_q0 <= vbuf0[vbuf_raddr];
-            vbuf_q1 <= vbuf1[vbuf_raddr];
-            vbuf_q2 <= vbuf2[vbuf_raddr];
-            vbuf_q3 <= vbuf3[vbuf_raddr];
-            vbuf_q4 <= vbuf4[vbuf_raddr];
-        end
+        if (vbuf_re_b[0]) vbuf_q0 <= vbuf0[vbuf_raddr0];
+        if (vbuf_re_b[1]) vbuf_q1 <= vbuf1[vbuf_raddr1];
+        if (vbuf_re_b[2]) vbuf_q2 <= vbuf2[vbuf_raddr2];
+        if (vbuf_re_b[3]) vbuf_q3 <= vbuf3[vbuf_raddr3];
+        if (vbuf_re_b[4]) vbuf_q4 <= vbuf4[vbuf_raddr4];
+    end
+
+    // CSUM_RAM: 128 x 64-bit (1 BRAM36) holding 512 signed 16-bit column sums
+    (* ram_style = "block" *) reg [63:0] csum_ram [0:127];
+    reg         csum_we;
+    reg  [6:0]  csum_waddr;
+    reg  [63:0] csum_wdata;
+    reg         csum_re;
+    reg  [6:0]  csum_raddr;
+    reg  [63:0] csum_q;
+
+    always @(posedge clk) begin
+        if (csum_we) csum_ram[csum_waddr] <= csum_wdata;
+        if (csum_re) csum_q <= csum_ram[csum_raddr];
     end
 
     // -------------------------------------------------------------------------
@@ -325,33 +341,45 @@ module NPU (
     );
 
     // -------------------------------------------------------------------------
-    // Unified AXI4 Read Sub-FSM (handles LOAD_A row, LOAD_B col, LOAD_BIAS)
+    // 2-Deep Pipelined AXI4 Read Engine (AR decoupled from R)
+    // Modes:
+    //   RMODE_A        : single row of A (arbitrary byte alignment, <= 2048 B)
+    //   RMODE_B        : single col of B (arbitrary byte alignment, <= 2048 B)
+    //   RMODE_BIAS     : int32 bias vector (4B-aligned, <= 256 words)
+    //   RMODE_VBUF     : vector load into vbuf[id] (arbitrary align, <= 512 B)
+    //   RMODE_A_CONTIG : all M rows of A contiguously (4B-aligned, <= 256 KB)
+    //   RMODE_CSUM     : wire-speed 512-ch int16 col-sum (4B-aligned, <= 64 KB)
     // -------------------------------------------------------------------------
-    localparam [2:0] RD_IDLE  = 3'd0,
-                     RD_AR    = 3'd1,
-                     RD_DATA  = 3'd2,
-                     RD_DRAIN = 3'd3,
-                     RD_FLUSH = 3'd4,
-                     RD_DONE  = 3'd5;
+    localparam [1:0] RD_IDLE  = 2'd0,
+                     RD_RUN   = 2'd1,
+                     RD_FLUSH = 2'd2,
+                     RD_DONE  = 2'd3;
 
-    localparam [1:0] RMODE_A    = 2'd0,
-                     RMODE_B    = 2'd1,
-                     RMODE_BIAS = 2'd2,
-                     RMODE_VBUF = 2'd3;
+    localparam [2:0] RMODE_A        = 3'd0,
+                     RMODE_B        = 3'd1,
+                     RMODE_BIAS     = 3'd2,
+                     RMODE_VBUF     = 3'd3,
+                     RMODE_A_CONTIG = 3'd4,
+                     RMODE_CSUM     = 3'd5;
 
-    reg [2:0]  rd_state;
-    reg [1:0]  rd_mode;
+    reg [1:0]  rd_state;
+    reg [2:0]  rd_mode;
     reg [5:0]  rd_a_bank;
     reg [9:0]  rd_a_base_word;
     reg [6:0]  rd_a_row_idx;
     reg        rd_b_buf;
     reg [2:0]  rd_vbuf_id;
 
-    reg [31:0] rd_cur_addr;
+    // AR channel registers (issues up to 2 outstanding bursts)
+    reg [31:0] ar_cur_addr;
+    reg [16:0] ar_words_left;    // up to 65536 words (256 KB)
+    reg [1:0]  rfifo_cnt;        // 0..2 outstanding AR bursts
+    reg [8:0]  rfifo_len0, rfifo_len1;
+
+    // R channel registers
     reg [1:0]  rd_start_off;
-    reg [10:0] rd_words_left;
-    reg [11:0] rd_bytes_rem;
-    reg [8:0]  rd_burst, rd_beat;
+    reg [18:0] rd_bytes_rem;
+    reg [8:0]  rd_beat;
     reg [9:0]  rd_out_word;
     reg [23:0] rd_carry;
     reg [1:0]  rd_have_bytes;
@@ -359,22 +387,38 @@ module NPU (
     reg        rd_err;
     reg signed [19:0] rd_sum;
 
+    // RMODE_CSUM state
+    reg [7:0]  cs_rows_rem;
+    reg [7:0]  cs_words_per_row;
+    reg [7:0]  cs_row_idx;
+    reg [6:0]  cs_word_idx;
+
+    // Start command registers (driven by Main FSM)
     reg        rd_start_cmd;
-    reg [1:0]  rd_start_mode;
+    reg [2:0]  rd_start_mode;
     reg [31:0] rd_start_addr;
-    reg [11:0] rd_start_bytes;
+    reg [18:0] rd_start_bytes;
     reg [5:0]  rd_start_abank;
     reg [9:0]  rd_start_abase;
     reg [6:0]  rd_start_arow;
     reg        rd_start_bbuf;
     reg [2:0]  rd_start_vbuf;
+    reg [7:0]  rd_start_cs_rows;
+    reg [7:0]  rd_start_cs_wpr;
 
     wire rd_done_pulse = (rd_state == RD_DONE);
 
-    wire [10:0] rd_page_words = 11'd1024 - {1'b0, rd_cur_addr[11:2]};
-    wire [10:0] rd_cap_words  = (rd_words_left > 11'd256) ? 11'd256 : rd_words_left;
-    wire [8:0]  rd_next_burst = (rd_cap_words > rd_page_words) ? rd_page_words[8:0] : rd_cap_words[8:0];
+    wire [10:0] ar_page_words = 11'd1024 - {1'b0, ar_cur_addr[11:2]};
+    wire [10:0] ar_cap_words  = (ar_words_left > 17'd256) ? 11'd256 : ar_words_left[10:0];
+    wire [8:0]  ar_next_burst = (ar_cap_words > ar_page_words) ? ar_page_words[8:0] : ar_cap_words[8:0];
 
+    wire ar_want = (rd_state == RD_RUN) && (ar_words_left != 17'd0) && (rfifo_cnt < 2'd2);
+    wire ar_fire = ar_want && M_AXI_ARREADY;
+    wire r_can   = (rd_state == RD_RUN) && (rfifo_cnt != 2'd0);
+    wire r_fire  = r_can && M_AXI_RVALID;
+    wire r_last  = r_fire && M_AXI_RLAST;
+
+    // Byte-unaligned unpacker for RMODE_A / RMODE_B / RMODE_VBUF
     reg [2:0]  pk_in_bytes;
     reg [31:0] pk_in_shifted;
     reg [2:0]  pk_take;
@@ -388,6 +432,12 @@ module NPU (
     reg        pk_need_tail;
     reg signed [10:0] pk_beat_sum;
 
+    wire signed [10:0] raw_rdata_sum =
+        {{3{M_AXI_RDATA[7]}},  M_AXI_RDATA[7:0]}   +
+        {{3{M_AXI_RDATA[15]}}, M_AXI_RDATA[15:8]}  +
+        {{3{M_AXI_RDATA[23]}}, M_AXI_RDATA[23:16]} +
+        {{3{M_AXI_RDATA[31]}}, M_AXI_RDATA[31:24]};
+
     always @(*) begin
         if (rd_first_beat) begin
             pk_in_bytes   = 3'd4 - {1'b0, rd_start_off};
@@ -397,7 +447,7 @@ module NPU (
             pk_in_shifted = M_AXI_RDATA;
         end
 
-        if ({9'd0, pk_in_bytes} > rd_bytes_rem)
+        if ({16'd0, pk_in_bytes} > rd_bytes_rem)
             pk_take = rd_bytes_rem[2:0];
         else
             pk_take = pk_in_bytes;
@@ -430,11 +480,11 @@ module NPU (
             pk_emit_word  = pk_combined[31:0];
             pk_next_carry = pk_combined[55:32];
             pk_next_have  = pk_tot[1:0];
-            if ((rd_bytes_rem == {9'd0, pk_take}) && (pk_tot > 3'd4)) begin
+            if ((rd_bytes_rem == {16'd0, pk_take}) && (pk_tot > 3'd4)) begin
                 pk_need_tail = 1'b1;
             end
         end else begin
-            if (rd_bytes_rem == {9'd0, pk_take}) begin
+            if (rd_bytes_rem == {16'd0, pk_take}) begin
                 pk_emit_now   = (pk_tot != 3'd0);
                 pk_emit_word  = pk_combined[31:0];
                 pk_next_carry = 24'd0;
@@ -448,6 +498,22 @@ module NPU (
         end
     end
 
+    // CSUM 4x signed int16 lane addition
+    wire signed [15:0] cs_b0 = {{8{M_AXI_RDATA[7]}},  M_AXI_RDATA[7:0]};
+    wire signed [15:0] cs_b1 = {{8{M_AXI_RDATA[15]}}, M_AXI_RDATA[15:8]};
+    wire signed [15:0] cs_b2 = {{8{M_AXI_RDATA[23]}}, M_AXI_RDATA[23:16]};
+    wire signed [15:0] cs_b3 = {{8{M_AXI_RDATA[31]}}, M_AXI_RDATA[31:24]};
+    wire [63:0] cs_new_val = (cs_row_idx == 8'd0)
+        ? {cs_b3, cs_b2, cs_b1, cs_b0}
+        : { ($signed(csum_q[63:48]) + cs_b3),
+            ($signed(csum_q[47:32]) + cs_b2),
+            ($signed(csum_q[31:16]) + cs_b1),
+            ($signed(csum_q[15:0])  + cs_b0) };
+
+    wire [6:0] cs_next_word = ({1'b0, cs_word_idx} + 8'd1 == cs_words_per_row)
+                              ? 7'd0 : (cs_word_idx + 7'd1);
+
+    // Combinational writes into A_BUF, B_BUF, BIAS_BUF, CSUM_RAM
     always @(*) begin
         abuf_we_mask = 64'd0;
         abuf_waddr   = rd_a_base_word + rd_out_word;
@@ -459,12 +525,22 @@ module NPU (
         bias_we      = 1'b0;
         bias_waddr   = rd_out_word[7:0];
         bias_wdata   = M_AXI_RDATA;
+        csum_we      = 1'b0;
+        csum_waddr   = cs_word_idx;
+        csum_wdata   = cs_new_val;
 
-        if (rd_state == RD_DATA && M_AXI_RVALID && !rd_err && M_AXI_RRESP == 2'b00) begin
+        if (r_fire && !rd_err && M_AXI_RRESP == 2'b00) begin
             if (rd_mode == RMODE_BIAS) begin
                 bias_we    = 1'b1;
                 bias_waddr = rd_out_word[7:0];
                 bias_wdata = M_AXI_RDATA;
+            end else if (rd_mode == RMODE_A_CONTIG) begin
+                abuf_we_mask[rd_a_bank] = 1'b1;
+                abuf_wdata              = M_AXI_RDATA;
+            end else if (rd_mode == RMODE_CSUM) begin
+                csum_we    = 1'b1;
+                csum_waddr = cs_word_idx;
+                csum_wdata = cs_new_val;
             end else if (pk_emit_now) begin
                 if (rd_mode == RMODE_A) begin
                     abuf_we_mask[rd_a_bank] = 1'b1;
@@ -487,107 +563,158 @@ module NPU (
         end
     end
 
-    wire [12:0] rd_start_total_bytes = {1'b0, rd_start_bytes} + {11'd0, rd_start_addr[1:0]} + 13'd3;
+    wire [19:0] rd_start_total_bytes = {1'b0, rd_start_bytes} + {18'd0, rd_start_addr[1:0]} + 20'd3;
+    reg         rd_tail_pending;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            rd_state       <= RD_IDLE;
-            rd_mode        <= RMODE_A;
-            rd_a_bank      <= 6'd0;
-            rd_a_base_word <= 10'd0;
-            rd_a_row_idx   <= 7'd0;
-            rd_b_buf       <= 1'b0;
-            rd_vbuf_id     <= 3'd0;
-            rd_cur_addr    <= 32'd0;
-            rd_start_off   <= 2'd0;
-            rd_words_left  <= 11'd0;
-            rd_bytes_rem   <= 12'd0;
-            rd_burst       <= 9'd0;
-            rd_beat        <= 9'd0;
-            rd_out_word    <= 10'd0;
-            rd_carry       <= 24'd0;
-            rd_have_bytes  <= 2'd0;
-            rd_first_beat  <= 1'b1;
-            rd_err         <= 1'b0;
-            rd_sum         <= 20'sd0;
-            b_col_sum[0]   <= 20'sd0;
-            b_col_sum[1]   <= 20'sd0;
+            rd_state         <= RD_IDLE;
+            rd_mode          <= RMODE_A;
+            rd_a_bank        <= 6'd0;
+            rd_a_base_word   <= 10'd0;
+            rd_a_row_idx     <= 7'd0;
+            rd_b_buf         <= 1'b0;
+            rd_vbuf_id       <= 3'd0;
+            ar_cur_addr      <= 32'd0;
+            ar_words_left    <= 17'd0;
+            rfifo_cnt        <= 2'd0;
+            rfifo_len0       <= 9'd0;
+            rfifo_len1       <= 9'd0;
+            rd_start_off     <= 2'd0;
+            rd_bytes_rem     <= 19'd0;
+            rd_beat          <= 9'd0;
+            rd_out_word      <= 10'd0;
+            rd_carry         <= 24'd0;
+            rd_have_bytes    <= 2'd0;
+            rd_first_beat    <= 1'b1;
+            rd_err           <= 1'b0;
+            rd_sum           <= 20'sd0;
+            rd_tail_pending  <= 1'b0;
+            cs_rows_rem      <= 8'd0;
+            cs_words_per_row <= 8'd0;
+            cs_row_idx       <= 8'd0;
+            cs_word_idx      <= 7'd0;
+            b_col_sum[0]     <= 20'sd0;
+            b_col_sum[1]     <= 20'sd0;
         end else begin
             case (rd_state)
                 RD_IDLE: begin
                     if (rd_start_cmd) begin
-                        rd_mode        <= rd_start_mode;
-                        rd_a_bank      <= rd_start_abank;
-                        rd_a_base_word <= rd_start_abase;
-                        rd_a_row_idx   <= rd_start_arow;
-                        rd_b_buf       <= rd_start_bbuf;
-                        rd_vbuf_id     <= rd_start_vbuf;
-                        rd_cur_addr    <= {rd_start_addr[31:2], 2'b00};
-                        rd_start_off   <= rd_start_addr[1:0];
-                        rd_words_left  <= rd_start_total_bytes[12:2];
-                        rd_bytes_rem   <= rd_start_bytes;
-                        rd_out_word    <= 10'd0;
-                        rd_carry       <= 24'd0;
-                        rd_have_bytes  <= 2'd0;
-                        rd_first_beat  <= 1'b1;
-                        rd_err         <= 1'b0;
-                        rd_sum         <= 20'sd0;
-                        rd_state       <= RD_AR;
+                        rd_mode          <= rd_start_mode;
+                        rd_a_bank        <= rd_start_abank;
+                        rd_a_base_word   <= rd_start_abase;
+                        rd_a_row_idx     <= rd_start_arow;
+                        rd_b_buf         <= rd_start_bbuf;
+                        rd_vbuf_id       <= rd_start_vbuf;
+                        ar_cur_addr      <= {rd_start_addr[31:2], 2'b00};
+                        ar_words_left    <= rd_start_total_bytes[18:2];
+                        rfifo_cnt        <= 2'd0;
+                        rd_start_off     <= rd_start_addr[1:0];
+                        rd_bytes_rem     <= rd_start_bytes;
+                        rd_beat          <= 9'd0;
+                        rd_out_word      <= 10'd0;
+                        rd_carry         <= 24'd0;
+                        rd_have_bytes    <= 2'd0;
+                        rd_first_beat    <= 1'b1;
+                        rd_err           <= 1'b0;
+                        rd_sum           <= 20'sd0;
+                        rd_tail_pending  <= 1'b0;
+                        cs_rows_rem      <= rd_start_cs_rows;
+                        cs_words_per_row <= rd_start_cs_wpr;
+                        cs_row_idx       <= 8'd0;
+                        cs_word_idx      <= 7'd0;
+                        rd_state         <= RD_RUN;
                     end
                 end
 
-                RD_AR: begin
-                    if (M_AXI_ARREADY) begin
-                        rd_burst <= rd_next_burst;
-                        rd_beat  <= 9'd0;
-                        rd_state <= RD_DATA;
-                    end
-                end
+                RD_RUN: begin
+                    // AR + R outstanding queue update
+                    case ({ar_fire, r_last})
+                        2'b10: begin
+                            if (rfifo_cnt == 2'd0) rfifo_len0 <= ar_next_burst;
+                            else                   rfifo_len1 <= ar_next_burst;
+                            rfifo_cnt <= rfifo_cnt + 2'd1;
+                        end
+                        2'b01: begin
+                            rfifo_len0 <= rfifo_len1;
+                            rfifo_cnt  <= rfifo_cnt - 2'd1;
+                        end
+                        2'b11: begin
+                            if (rfifo_cnt == 2'd1) begin
+                                rfifo_len0 <= ar_next_burst;
+                            end else begin
+                                rfifo_len0 <= rfifo_len1;
+                                rfifo_len1 <= ar_next_burst;
+                            end
+                        end
+                        default: ;
+                    endcase
 
-                RD_DATA: begin
-                    if (M_AXI_RVALID) begin
-                        rd_beat       <= rd_beat + 9'd1;
+                    if (ar_fire) begin
+                        ar_cur_addr   <= ar_cur_addr + {21'd0, ar_next_burst, 2'b00};
+                        ar_words_left <= ar_words_left - {8'd0, ar_next_burst};
+                    end
+
+                    if (r_fire) begin
                         rd_first_beat <= 1'b0;
-
                         if (M_AXI_RRESP != 2'b00) begin
                             rd_err <= 1'b1;
                         end
 
                         if (rd_mode == RMODE_BIAS) begin
                             rd_out_word <= rd_out_word + 10'd1;
+                        end else if (rd_mode == RMODE_A_CONTIG) begin
+                            if (rd_out_word + 10'd1 == cfg_K_words) begin
+                                a_row_sum[rd_a_row_idx] <= rd_sum + {{9{raw_rdata_sum[10]}}, raw_rdata_sum};
+                                rd_out_word  <= 10'd0;
+                                rd_sum       <= 20'sd0;
+                                rd_a_row_idx <= rd_a_row_idx + 7'd1;
+                                rd_a_bank    <= rd_a_bank + 6'd1;
+                                if (rd_a_bank == 6'd63) begin
+                                    rd_a_base_word <= rd_a_base_word + cfg_K_words;
+                                end
+                            end else begin
+                                rd_out_word <= rd_out_word + 10'd1;
+                                rd_sum      <= rd_sum + {{9{raw_rdata_sum[10]}}, raw_rdata_sum};
+                            end
+                        end else if (rd_mode == RMODE_CSUM) begin
+                            if ({1'b0, cs_word_idx} + 8'd1 == cs_words_per_row) begin
+                                cs_word_idx <= 7'd0;
+                                cs_row_idx  <= cs_row_idx + 8'd1;
+                            end else begin
+                                cs_word_idx <= cs_word_idx + 7'd1;
+                            end
                         end else begin
-                            rd_bytes_rem  <= rd_bytes_rem - {9'd0, pk_take};
+                            rd_bytes_rem  <= rd_bytes_rem - {16'd0, pk_take};
                             rd_carry      <= pk_next_carry;
                             rd_have_bytes <= pk_next_have;
                             rd_sum        <= rd_sum + {{9{pk_beat_sum[10]}}, pk_beat_sum};
                             if (pk_emit_now) begin
                                 rd_out_word <= rd_out_word + 10'd1;
                             end
+                            if (pk_need_tail) begin
+                                rd_tail_pending <= 1'b1;
+                            end
                         end
 
-                        if (M_AXI_RLAST || (rd_beat + 9'd1 == rd_burst)) begin
-                            if (!M_AXI_RLAST || (rd_beat + 9'd1 != rd_burst) ||
-                                (M_AXI_RRESP != 2'b00) || rd_err) begin
-                                rd_err   <= 1'b1;
-                                rd_state <= M_AXI_RLAST ? RD_DONE : RD_DRAIN;
-                            end else if (rd_words_left == {2'd0, rd_burst}) begin
-                                if ((rd_mode != RMODE_BIAS) && pk_need_tail) begin
+                        if (M_AXI_RLAST) begin
+                            rd_beat <= 9'd0;
+                            if (rd_beat + 9'd1 != rfifo_len0) begin
+                                rd_err <= 1'b1;
+                            end
+                            // Completion check: no more ARs to issue AND this was the last inflight burst
+                            if (((ar_words_left == 17'd0) || (ar_fire && ({8'd0, ar_next_burst} == ar_words_left))) &&
+                                !ar_fire && (rfifo_cnt == 2'd1)) begin
+                                if ((rd_mode == RMODE_A || rd_mode == RMODE_B || rd_mode == RMODE_VBUF) &&
+                                    (rd_tail_pending || pk_need_tail) && !rd_err && M_AXI_RRESP == 2'b00) begin
                                     rd_state <= RD_FLUSH;
                                 end else begin
                                     rd_state <= RD_DONE;
                                 end
-                            end else begin
-                                rd_cur_addr   <= rd_cur_addr + {21'd0, rd_burst, 2'b00};
-                                rd_words_left <= rd_words_left - {2'd0, rd_burst};
-                                rd_state      <= RD_AR;
                             end
+                        end else begin
+                            rd_beat <= rd_beat + 9'd1;
                         end
-                    end
-                end
-
-                RD_DRAIN: begin
-                    if (M_AXI_RVALID && M_AXI_RLAST) begin
-                        rd_state <= RD_DONE;
                     end
                 end
 
@@ -613,64 +740,27 @@ module NPU (
     end
 
     // -------------------------------------------------------------------------
-    // Main Controller FSM
+    // Independent 4-Outstanding Pipelined AXI4 Writeback Engine
+    // Runs concurrently with GEMM compute (double-buffered C_BUF) and with
+    // EW_DMA_LD / EW_VEC_OP (per-bank VBUF read mux)!
     // -------------------------------------------------------------------------
-    localparam [4:0] ST_IDLE          = 5'd0,
-                     ST_LA_START      = 5'd1,
-                     ST_LA_WAIT       = 5'd2,
-                     ST_LB_WAIT       = 5'd3,
-                     ST_RUN_INIT      = 5'd4,
-                     ST_RUN_WAIT_B0   = 5'd5,
-                     ST_RUN_COL_PREP  = 5'd6,
-                     ST_RUN_COL_START = 5'd7,
-                     ST_RUN_GRP_WAIT  = 5'd8,
-                     ST_RUN_MAC       = 5'd9,
-                     ST_RUN_MAC_DONE  = 5'd10,
-                     ST_RUN_WAIT_DMA  = 5'd11,
-                     ST_RUN_DRAIN_ALL = 5'd12,
-                     ST_WB_ROW_INIT   = 5'd13,
-                     ST_WB_AW         = 5'd14,
-                     ST_WB_PRIME      = 5'd15,
-                     ST_WB_W          = 5'd16,
-                     ST_WB_B          = 5'd17,
-                     ST_EW_WAIT       = 5'd18,
-                     ST_VLD_WAIT      = 5'd19,
-                     ST_VEC_RUN       = 5'd20,
-                     ST_DONE          = 5'd21;
+    localparam [2:0] WB_IDLE     = 3'd0,
+                     WB_ROW_INIT = 3'd1,
+                     WB_WAIT_SLT = 3'd2,
+                     WB_AW       = 3'd3,
+                     WB_PRIME    = 3'd4,
+                     WB_W        = 3'd5,
+                     WB_WAIT_B   = 3'd6;
 
-    reg [4:0]  state;
-
-    reg [7:0]  la_row;
-    reg [31:0] la_addr;
-    reg [9:0]  la_grp_base;
-
-    reg [8:0]  col_j;
-    reg [31:0] b_cur_addr;
-    reg [31:0] c_base_addr;
-    reg        prefetch_active;
-    reg        prefetch_err;
-    reg signed [31:0] k_zp_prod;
-    (* use_dsp = "yes" *) reg signed [35:0] zpa_bsum_r;
-    reg signed [31:0] col_const_r;
-
-    reg [1:0]  grp;
-    reg [9:0]  grp_a_base;
-    reg [9:0]  k_idx;
-    reg        mac_bram_valid, mac_bram_first, mac_bram_last;
-
-    // Streaming Vector-EW registers
-    reg [7:0]  vec_words;
-    reg [2:0]  vec_src1, vec_src2, vec_dst;
-    reg        vec_no_write;
-    reg [1:0]  vec_op, vec_smode;
-    reg [31:0] vec_scalar4;
-    reg [7:0]  vec_rd_idx, vec_wr_idx;
-    reg        vec_rd_done, vec_bram_v;
-    reg signed [31:0] vec_sum;
-
+    reg [2:0]  wb_state;
     reg        wb_is_vbuf;
+    reg        wb_c_buf;
     reg [2:0]  wb_vbuf_id;
     reg [7:0]  wb_vbuf_words;
+    reg [7:0]  wb_M;
+    reg [8:0]  wb_N;
+    reg [6:0]  wb_N_words;
+    reg [31:0] wb_c_stride;
 
     reg [7:0]  wb_row;
     reg [31:0] wb_row_addr;
@@ -681,27 +771,32 @@ module NPU (
     reg [7:0]  wb_beat_global;
     reg [8:0]  wb_burst, wb_beat;
     reg [31:0] wb_prev_word, wb_cur_word;
+    reg [2:0]  wb_b_pend;    // 0..4 outstanding AXI write responses
+    reg        wb_err;
 
-    wire [10:0] wb_page_words = 11'd1024 - {1'b0, wb_cur_addr[11:2]};
-    wire [10:0] wb_left_ext   = {3'd0, wb_beats_left};
-    wire [8:0]  wb_next_burst = (wb_left_ext > wb_page_words) ? wb_page_words[8:0] : wb_left_ext[8:0];
+    // Kick interface from Main FSM
+    reg        wb_kick;
+    reg        wb_kick_is_vbuf;
+    reg        wb_kick_cbuf;
+    reg [2:0]  wb_kick_vbuf_id;
+    reg [7:0]  wb_kick_vbuf_words;
+    reg [31:0] wb_kick_addr;
 
-    reg [31:0] vbuf_q_src1, vbuf_q_src2, vbuf_q_wb;
+    wire wb_busy        = (wb_state != WB_IDLE) || wb_kick;
+    wire wb_vbuf_active = ((wb_state != WB_IDLE) && wb_is_vbuf) ||
+                          (wb_kick && wb_kick_is_vbuf);
+    wire [2:0] wb_vbuf_id_eff = wb_kick ? wb_kick_vbuf_id : wb_vbuf_id;
+
+    wire [9:0]  wb_row_total_bytes = {1'b0, wb_N} + {8'd0, wb_row_addr[1:0]} + 10'd3;
+    wire [10:0] wb_page_words      = 11'd1024 - {1'b0, wb_cur_addr[11:2]};
+    wire [10:0] wb_left_ext        = {3'd0, wb_beats_left};
+    wire [8:0]  wb_next_burst      = (wb_left_ext > wb_page_words) ? wb_page_words[8:0] : wb_left_ext[8:0];
+
+    wire wb_aw_fire = (wb_state == WB_AW) && M_AXI_AWREADY;
+    wire wb_b_fire  = M_AXI_BVALID;
+
+    reg [31:0] vbuf_q_wb;
     always @(*) begin
-        case (vec_src1)
-            3'd0: vbuf_q_src1 = vbuf_q0;
-            3'd1: vbuf_q_src1 = vbuf_q1;
-            3'd2: vbuf_q_src1 = vbuf_q2;
-            3'd3: vbuf_q_src1 = vbuf_q3;
-            default: vbuf_q_src1 = vbuf_q4;
-        endcase
-        case (vec_src2)
-            3'd0: vbuf_q_src2 = vbuf_q0;
-            3'd1: vbuf_q_src2 = vbuf_q1;
-            3'd2: vbuf_q_src2 = vbuf_q2;
-            3'd3: vbuf_q_src2 = vbuf_q3;
-            default: vbuf_q_src2 = vbuf_q4;
-        endcase
         case (wb_vbuf_id)
             3'd0: vbuf_q_wb = vbuf_q0;
             3'd1: vbuf_q_wb = vbuf_q1;
@@ -709,32 +804,6 @@ module NPU (
             3'd3: vbuf_q_wb = vbuf_q3;
             default: vbuf_q_wb = vbuf_q4;
         endcase
-    end
-
-    wire signed [10:0] ew_out4_sum =
-        {{3{ew_out4[7]}},  ew_out4[7:0]}   +
-        {{3{ew_out4[15]}}, ew_out4[15:8]}  +
-        {{3{ew_out4[23]}}, ew_out4[23:16]} +
-        {{3{ew_out4[31]}}, ew_out4[31:24]};
-
-    always @(*) begin
-        vbuf_we    = 5'd0;
-        vbuf_waddr = 7'd0;
-        vbuf_wdata = 32'd0;
-        if (rd_state == RD_DATA && M_AXI_RVALID && !rd_err && M_AXI_RRESP == 2'b00 &&
-            rd_mode == RMODE_VBUF && pk_emit_now) begin
-            if (rd_vbuf_id < 3'd5) vbuf_we[rd_vbuf_id] = 1'b1;
-            vbuf_waddr = rd_out_word[6:0];
-            vbuf_wdata = pk_emit_word;
-        end else if (rd_state == RD_FLUSH && !rd_err && rd_mode == RMODE_VBUF) begin
-            if (rd_vbuf_id < 3'd5) vbuf_we[rd_vbuf_id] = 1'b1;
-            vbuf_waddr = rd_out_word[6:0];
-            vbuf_wdata = {8'd0, rd_carry};
-        end else if (state == ST_VEC_RUN && ew_done && !vec_no_write) begin
-            if (vec_dst < 3'd5) vbuf_we[vec_dst] = 1'b1;
-            vbuf_waddr = vec_wr_idx[6:0];
-            vbuf_wdata = ew_out4;
-        end
     end
 
     reg [31:0] wb_wdata_mux;
@@ -758,58 +827,334 @@ module NPU (
             for (wl = 0; wl < 4; wl = wl + 1) begin
                 wb_byte_pos = $signed({1'b0, wb_beat_global, 2'b00}) + $signed(wl[10:0]) -
                               $signed({9'd0, wb_start_off});
-                wb_wstrb_mux[wl] = (wb_byte_pos >= 11'sd0) && (wb_byte_pos < $signed({2'd0, cfg_N}));
+                wb_wstrb_mux[wl] = (wb_byte_pos >= 11'sd0) && (wb_byte_pos < $signed({2'd0, wb_N}));
             end
         end
     end
 
-    wire [7:0] wb_idx_p0 = wb_beat_global;
-    wire [7:0] wb_idx_p1 = wb_beat_global + 8'd1;
-    wire [7:0] wb_idx_p2 = wb_beat_global + 8'd2;
-    wire [6:0] wb_max_w  = cfg_N_words - 7'd1;
-    wire [6:0] wb_rd_off_p0 = (wb_idx_p0 >= {1'b0, cfg_N_words}) ? wb_max_w : wb_idx_p0[6:0];
-    wire [6:0] wb_rd_off_p1 = (wb_idx_p1 >= {1'b0, cfg_N_words}) ? wb_max_w : wb_idx_p1[6:0];
-    wire [6:0] wb_rd_off_p2 = (wb_idx_p2 >= {1'b0, cfg_N_words}) ? wb_max_w : wb_idx_p2[6:0];
+    wire [7:0] wb_idx_p0   = wb_beat_global;
+    wire [7:0] wb_idx_p1   = wb_beat_global + 8'd1;
+    wire [7:0] wb_idx_p2   = wb_beat_global + 8'd2;
+    wire [6:0] wb_max_w    = wb_N_words - 7'd1;
+    wire [6:0] wb_rd_off_p0 = (wb_idx_p0 >= {1'b0, wb_N_words}) ? wb_max_w : wb_idx_p0[6:0];
+    wire [6:0] wb_rd_off_p1 = (wb_idx_p1 >= {1'b0, wb_N_words}) ? wb_max_w : wb_idx_p1[6:0];
+    wire [6:0] wb_rd_off_p2 = (wb_idx_p2 >= {1'b0, wb_N_words}) ? wb_max_w : wb_idx_p2[6:0];
 
     wire [7:0] vwb_max_w   = wb_vbuf_words - 8'd1;
     wire [6:0] vwb_off_p0  = (wb_idx_p0 >= wb_vbuf_words) ? vwb_max_w[6:0] : wb_idx_p0[6:0];
     wire [6:0] vwb_off_p1  = (wb_idx_p1 >= wb_vbuf_words) ? vwb_max_w[6:0] : wb_idx_p1[6:0];
     wire [6:0] vwb_off_p2  = (wb_idx_p2 >= wb_vbuf_words) ? vwb_max_w[6:0] : wb_idx_p2[6:0];
 
-    always @(*) begin
-        c_re    = 1'b0;
-        c_raddr = 12'd0;
-        vbuf_re    = 1'b0;
-        vbuf_raddr = 7'd0;
-        if (state == ST_VEC_RUN && !vec_rd_done) begin
-            vbuf_re    = 1'b1;
-            vbuf_raddr = vec_rd_idx[6:0];
-        end else if (wb_is_vbuf) begin
-            if (state == ST_WB_AW && M_AXI_AWREADY) begin
-                vbuf_re    = 1'b1;
-                vbuf_raddr = vwb_off_p0;
-            end else if (state == ST_WB_PRIME) begin
-                vbuf_re    = 1'b1;
-                vbuf_raddr = vwb_off_p1;
-            end else if (state == ST_WB_W && M_AXI_WREADY) begin
-                vbuf_re    = 1'b1;
-                vbuf_raddr = vwb_off_p2;
-            end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wb_state       <= WB_IDLE;
+            wb_is_vbuf     <= 1'b0;
+            wb_c_buf       <= 1'b0;
+            wb_vbuf_id     <= 3'd0;
+            wb_vbuf_words  <= 8'd0;
+            wb_M           <= 8'd0;
+            wb_N           <= 9'd0;
+            wb_N_words     <= 7'd0;
+            wb_c_stride    <= 32'd0;
+            wb_row         <= 8'd0;
+            wb_row_addr    <= 32'd0;
+            wb_buf_base    <= 12'd0;
+            wb_start_off   <= 2'd0;
+            wb_cur_addr    <= 32'd0;
+            wb_beats_left  <= 8'd0;
+            wb_beat_global <= 8'd0;
+            wb_burst       <= 9'd0;
+            wb_beat        <= 9'd0;
+            wb_prev_word   <= 32'd0;
+            wb_cur_word    <= 32'd0;
+            wb_b_pend      <= 3'd0;
+            wb_err         <= 1'b0;
         end else begin
-            if (state == ST_WB_AW && M_AXI_AWREADY) begin
-                c_re    = 1'b1;
-                c_raddr = wb_buf_base + {5'd0, wb_rd_off_p0};
-            end else if (state == ST_WB_PRIME) begin
-                c_re    = 1'b1;
-                c_raddr = wb_buf_base + {5'd0, wb_rd_off_p1};
-            end else if (state == ST_WB_W && M_AXI_WREADY) begin
-                c_re    = 1'b1;
-                c_raddr = wb_buf_base + {5'd0, wb_rd_off_p2};
+            // Track outstanding write responses continuously
+            case ({wb_aw_fire, wb_b_fire})
+                2'b10: wb_b_pend <= wb_b_pend + 3'd1;
+                2'b01: wb_b_pend <= wb_b_pend - 3'd1;
+                default: ;
+            endcase
+            if (wb_b_fire && M_AXI_BRESP != 2'b00) begin
+                wb_err <= 1'b1;
             end
+
+            case (wb_state)
+                WB_IDLE: begin
+                    if (wb_kick) begin
+                        wb_is_vbuf <= wb_kick_is_vbuf;
+                        wb_err     <= 1'b0;
+                        if (wb_kick_is_vbuf) begin
+                            wb_vbuf_id     <= wb_kick_vbuf_id;
+                            wb_vbuf_words  <= wb_kick_vbuf_words;
+                            wb_start_off   <= 2'd0;
+                            wb_cur_addr    <= wb_kick_addr;
+                            wb_beats_left  <= wb_kick_vbuf_words;
+                            wb_beat_global <= 8'd0;
+                            wb_prev_word   <= 32'd0;
+                            wb_state       <= WB_WAIT_SLT;
+                        end else begin
+                            wb_c_buf    <= wb_kick_cbuf;
+                            wb_M        <= cfg_M;
+                            wb_N        <= cfg_N;
+                            wb_N_words  <= cfg_N_words;
+                            wb_c_stride <= cfg_c_stride;
+                            wb_row      <= 8'd0;
+                            wb_row_addr <= wb_kick_addr;
+                            wb_buf_base <= 12'd0;
+                            wb_state    <= WB_ROW_INIT;
+                        end
+                    end
+                end
+
+                WB_ROW_INIT: begin
+                    wb_start_off   <= wb_row_addr[1:0];
+                    wb_cur_addr    <= {wb_row_addr[31:2], 2'b00};
+                    wb_beats_left  <= wb_row_total_bytes[9:2];
+                    wb_beat_global <= 8'd0;
+                    wb_prev_word   <= 32'd0;
+                    wb_state       <= WB_WAIT_SLT;
+                end
+
+                WB_WAIT_SLT: begin
+                    if (wb_b_pend < 3'd4) begin
+                        wb_state <= WB_AW;
+                    end
+                end
+
+                WB_AW: begin
+                    if (M_AXI_AWREADY) begin
+                        wb_burst <= wb_next_burst;
+                        wb_beat  <= 9'd0;
+                        wb_state <= WB_PRIME;
+                    end
+                end
+
+                WB_PRIME: begin
+                    wb_cur_word <= wb_is_vbuf ? vbuf_q_wb : c_rdata;
+                    wb_state    <= WB_W;
+                end
+
+                WB_W: begin
+                    if (M_AXI_WREADY) begin
+                        wb_prev_word   <= wb_cur_word;
+                        wb_cur_word    <= wb_is_vbuf ? vbuf_q_wb : c_rdata;
+                        wb_beat_global <= wb_beat_global + 8'd1;
+                        wb_beat        <= wb_beat + 9'd1;
+                        if (wb_beat + 9'd1 == wb_burst) begin
+                            if ({1'b0, wb_beats_left} == wb_burst) begin
+                                if (wb_is_vbuf || (wb_row + 8'd1 == wb_M)) begin
+                                    wb_state <= WB_WAIT_B;
+                                end else begin
+                                    wb_row      <= wb_row + 8'd1;
+                                    wb_row_addr <= wb_row_addr + wb_c_stride;
+                                    wb_buf_base <= wb_buf_base + {5'd0, wb_N_words};
+                                    wb_state    <= WB_ROW_INIT;
+                                end
+                            end else begin
+                                wb_cur_addr   <= wb_cur_addr + {21'd0, wb_burst, 2'b00};
+                                wb_beats_left <= wb_beats_left - wb_burst[7:0];
+                                wb_state      <= WB_WAIT_SLT;
+                            end
+                        end
+                    end
+                end
+
+                WB_WAIT_B: begin
+                    if ((wb_b_pend == 3'd0) || (wb_b_pend == 3'd1 && wb_b_fire)) begin
+                        wb_is_vbuf <= 1'b0;
+                        wb_state   <= WB_IDLE;
+                    end
+                end
+
+                default: wb_state <= WB_IDLE;
+            endcase
         end
     end
 
-    // CFG_DIMS derived values (64 rows/group, 512 words/bank)
+    // -------------------------------------------------------------------------
+    // Main Controller FSM
+    // -------------------------------------------------------------------------
+    localparam [4:0] ST_IDLE          = 5'd0,
+                     ST_LA_WAIT_WB    = 5'd1,
+                     ST_LA_START      = 5'd2,
+                     ST_LA_WAIT       = 5'd3,
+                     ST_LB_WAIT       = 5'd4,
+                     ST_RUN_INIT      = 5'd5,
+                     ST_RUN_WAIT_B0   = 5'd6,
+                     ST_RUN_COL_PREP  = 5'd7,
+                     ST_RUN_COL_START = 5'd8,
+                     ST_RUN_GRP_WAIT  = 5'd9,
+                     ST_RUN_MAC       = 5'd10,
+                     ST_RUN_MAC_DONE  = 5'd11,
+                     ST_RUN_WAIT_DMA  = 5'd12,
+                     ST_RUN_DRAIN_ALL = 5'd13,
+                     ST_WAIT_WB_DONE  = 5'd14,
+                     ST_EW_WAIT       = 5'd15,
+                     ST_VLD_WAIT_WB   = 5'd16,
+                     ST_VLD_WAIT      = 5'd17,
+                     ST_VST_WAIT_WB   = 5'd18,
+                     ST_VEC_WAIT_WB   = 5'd19,
+                     ST_VEC_RUN       = 5'd20,
+                     ST_CSUM_WAIT_WB  = 5'd21,
+                     ST_CSUM_WAIT     = 5'd22,
+                     ST_CSUM_RD_WAIT  = 5'd23,
+                     ST_DONE          = 5'd24;
+
+    reg [4:0]  state;
+
+    reg [7:0]  la_row;
+    reg [31:0] la_addr;
+    reg [9:0]  la_grp_base;
+    reg        la_contig;
+
+    reg [8:0]  col_j;
+    reg [31:0] b_cur_addr;
+    reg [31:0] c_base_addr;
+    reg        run_is_async;
+    reg        prefetch_active;
+    reg        prefetch_err;
+    reg signed [31:0] k_zp_prod;
+    (* use_dsp = "yes" *) reg signed [35:0] zpa_bsum_r;
+    reg signed [31:0] col_const_r;
+
+    reg [1:0]  grp;
+    reg [9:0]  grp_a_base;
+    reg [9:0]  k_idx;
+    reg        mac_bram_valid, mac_bram_first, mac_bram_last;
+
+    // Streaming Vector-EW & pending DMA registers
+    reg [7:0]  vec_words;
+    reg [2:0]  vec_src1, vec_src2, vec_dst;
+    reg        vec_no_write;
+    reg [1:0]  vec_op, vec_smode;
+    reg [31:0] vec_scalar4;
+    reg [7:0]  vec_rd_idx, vec_wr_idx;
+    reg        vec_rd_done, vec_bram_v;
+    reg signed [31:0] vec_sum;
+
+    reg [31:0] pend_addr;
+    reg [7:0]  pend_words;
+    reg [2:0]  pend_vbuf_id;
+    reg        pend_st_async;
+    reg [7:0]  pend_cs_rows;
+    reg [7:0]  pend_cs_wpr;
+    reg        csum_rd_hi;
+
+    reg [31:0] vbuf_q_src1, vbuf_q_src2;
+    always @(*) begin
+        case (vec_src1)
+            3'd0: vbuf_q_src1 = vbuf_q0;
+            3'd1: vbuf_q_src1 = vbuf_q1;
+            3'd2: vbuf_q_src1 = vbuf_q2;
+            3'd3: vbuf_q_src1 = vbuf_q3;
+            default: vbuf_q_src1 = vbuf_q4;
+        endcase
+        case (vec_src2)
+            3'd0: vbuf_q_src2 = vbuf_q0;
+            3'd1: vbuf_q_src2 = vbuf_q1;
+            3'd2: vbuf_q_src2 = vbuf_q2;
+            3'd3: vbuf_q_src2 = vbuf_q3;
+            default: vbuf_q_src2 = vbuf_q4;
+        endcase
+    end
+
+    wire signed [10:0] ew_out4_sum =
+        {{3{ew_out4[7]}},  ew_out4[7:0]}   +
+        {{3{ew_out4[15]}}, ew_out4[15:8]}  +
+        {{3{ew_out4[23]}}, ew_out4[23:16]} +
+        {{3{ew_out4[31]}}, ew_out4[31:24]};
+
+    always @(*) begin
+        vbuf_we    = 5'd0;
+        vbuf_waddr = 7'd0;
+        vbuf_wdata = 32'd0;
+        if (r_fire && !rd_err && M_AXI_RRESP == 2'b00 &&
+            rd_mode == RMODE_VBUF && pk_emit_now) begin
+            if (rd_vbuf_id < 3'd5) vbuf_we[rd_vbuf_id] = 1'b1;
+            vbuf_waddr = rd_out_word[6:0];
+            vbuf_wdata = pk_emit_word;
+        end else if (rd_state == RD_FLUSH && !rd_err && rd_mode == RMODE_VBUF) begin
+            if (rd_vbuf_id < 3'd5) vbuf_we[rd_vbuf_id] = 1'b1;
+            vbuf_waddr = rd_out_word[6:0];
+            vbuf_wdata = {8'd0, rd_carry};
+        end else if (state == ST_VEC_RUN && ew_done && !vec_no_write) begin
+            if (vec_dst < 3'd5) vbuf_we[vec_dst] = 1'b1;
+            vbuf_waddr = vec_wr_idx[6:0];
+            vbuf_wdata = ew_out4;
+        end
+    end
+
+    // Per-bank VBUF read enable & address mux + C_BUF read port + CSUM_RAM read port
+    reg        wb_vbuf_re_w;
+    reg  [6:0] wb_vbuf_raddr_w;
+
+    always @(*) begin
+        c_re    = 1'b0;
+        c_raddr = 13'd0;
+        wb_vbuf_re_w    = 1'b0;
+        wb_vbuf_raddr_w = 7'd0;
+
+        if (wb_is_vbuf) begin
+            if (wb_state == WB_AW && M_AXI_AWREADY) begin
+                wb_vbuf_re_w    = 1'b1;
+                wb_vbuf_raddr_w = vwb_off_p0;
+            end else if (wb_state == WB_PRIME) begin
+                wb_vbuf_re_w    = 1'b1;
+                wb_vbuf_raddr_w = vwb_off_p1;
+            end else if (wb_state == WB_W && M_AXI_WREADY) begin
+                wb_vbuf_re_w    = 1'b1;
+                wb_vbuf_raddr_w = vwb_off_p2;
+            end
+        end else begin
+            if (wb_state == WB_AW && M_AXI_AWREADY) begin
+                c_re    = 1'b1;
+                c_raddr = {wb_c_buf, wb_buf_base + {5'd0, wb_rd_off_p0}};
+            end else if (wb_state == WB_PRIME) begin
+                c_re    = 1'b1;
+                c_raddr = {wb_c_buf, wb_buf_base + {5'd0, wb_rd_off_p1}};
+            end else if (wb_state == WB_W && M_AXI_WREADY) begin
+                c_re    = 1'b1;
+                c_raddr = {wb_c_buf, wb_buf_base + {5'd0, wb_rd_off_p2}};
+            end
+        end
+
+        // Per-bank VBUF read mux: async writeback owns wb_vbuf_id, ST_VEC_RUN owns the rest
+        vbuf_re_b[0] = (wb_vbuf_active && wb_vbuf_id == 3'd0) ? wb_vbuf_re_w : (state == ST_VEC_RUN && !vec_rd_done);
+        vbuf_re_b[1] = (wb_vbuf_active && wb_vbuf_id == 3'd1) ? wb_vbuf_re_w : (state == ST_VEC_RUN && !vec_rd_done);
+        vbuf_re_b[2] = (wb_vbuf_active && wb_vbuf_id == 3'd2) ? wb_vbuf_re_w : (state == ST_VEC_RUN && !vec_rd_done);
+        vbuf_re_b[3] = (wb_vbuf_active && wb_vbuf_id == 3'd3) ? wb_vbuf_re_w : (state == ST_VEC_RUN && !vec_rd_done);
+        vbuf_re_b[4] = (wb_vbuf_active && wb_vbuf_id == 3'd4) ? wb_vbuf_re_w : (state == ST_VEC_RUN && !vec_rd_done);
+
+        vbuf_raddr0  = (wb_vbuf_active && wb_vbuf_id == 3'd0) ? wb_vbuf_raddr_w : vec_rd_idx[6:0];
+        vbuf_raddr1  = (wb_vbuf_active && wb_vbuf_id == 3'd1) ? wb_vbuf_raddr_w : vec_rd_idx[6:0];
+        vbuf_raddr2  = (wb_vbuf_active && wb_vbuf_id == 3'd2) ? wb_vbuf_raddr_w : vec_rd_idx[6:0];
+        vbuf_raddr3  = (wb_vbuf_active && wb_vbuf_id == 3'd3) ? wb_vbuf_raddr_w : vec_rd_idx[6:0];
+        vbuf_raddr4  = (wb_vbuf_active && wb_vbuf_id == 3'd4) ? wb_vbuf_raddr_w : vec_rd_idx[6:0];
+
+        // CSUM_RAM read port: pre-reads next word during RMODE_CSUM, or reads on EW_CSUM_RD
+        csum_re    = 1'b0;
+        csum_raddr = 7'd0;
+        if (rd_state == RD_RUN && rd_mode == RMODE_CSUM) begin
+            csum_re    = 1'b1;
+            csum_raddr = r_fire ? cs_next_word : cs_word_idx;
+        end else if (state == ST_IDLE && NPU_start && funct3_i[2:0] == 3'd5 && funct7_i[3:0] == 4'd12) begin
+            csum_re    = 1'b1;
+            csum_raddr = rs1_i[7:1];
+        end
+    end
+
+    // VBUF conflict check for EW_VEC_OP
+    wire vec_uses_s1 = (vec_smode != 2'd1);
+    wire vec_uses_s2 = (vec_smode != 2'd2);
+    wire vec_wb_conflict = wb_vbuf_active && (
+        (vec_uses_s1 && wb_vbuf_id_eff == vec_src1) ||
+        (vec_uses_s2 && wb_vbuf_id_eff == vec_src2) ||
+        (!vec_no_write && wb_vbuf_id_eff == vec_dst)
+    );
+
+    // CFG_DIMS derived values (64 rows/group, 1024 words/bank)
     wire [15:0] dim_M_in      = rs1_i[15:0];
     wire [15:0] dim_N_in      = rs1_i[31:16];
     wire [15:0] dim_K_in      = rs2_i[15:0];
@@ -830,11 +1175,12 @@ module NPU (
     wire [6:0]  grp_rows_valid_w = (grp_rows_rem_w > 8'd64) ? 7'd64 : grp_rows_rem_w[6:0];
     wire [11:0] grp_c_base_w     = grp_row_base_w[6:0] * cfg_N_words;
 
-    wire [9:0]  wb_row_total_bytes = {1'b0, cfg_N} + {8'd0, wb_row_addr[1:0]} + 10'd3;
+    wire [18:0] la_contig_bytes_w = {11'd0, cfg_M} * {7'd0, cfg_K};
+    wire [17:0] cs_total_bytes_w  = ({10'd0, pend_cs_rows} * {10'd0, pend_cs_wpr}) << 2;
 
     // AXI4 Master Channel Outputs
-    assign M_AXI_ARADDR  = rd_cur_addr;
-    assign M_AXI_ARLEN   = rd_next_burst[7:0] - 8'd1;
+    assign M_AXI_ARADDR  = ar_cur_addr;
+    assign M_AXI_ARLEN   = ar_next_burst[7:0] - 8'd1;
     assign M_AXI_ARSIZE  = 3'b010;
     assign M_AXI_ARBURST = 2'b01;
     assign M_AXI_ARLOCK  = 1'b0;
@@ -842,8 +1188,8 @@ module NPU (
     assign M_AXI_ARPROT  = 3'b000;
     assign M_AXI_ARQOS   = 4'b0000;
     assign M_AXI_ARUSER  = 16'h0000;
-    assign M_AXI_ARVALID = (rd_state == RD_AR);
-    assign M_AXI_RREADY  = (rd_state == RD_DATA) || (rd_state == RD_DRAIN);
+    assign M_AXI_ARVALID = ar_want;
+    assign M_AXI_RREADY  = r_can;
 
     assign M_AXI_AWADDR  = wb_cur_addr;
     assign M_AXI_AWLEN   = wb_next_burst[7:0] - 8'd1;
@@ -854,145 +1200,151 @@ module NPU (
     assign M_AXI_AWPROT  = 3'b000;
     assign M_AXI_AWQOS   = 4'b0000;
     assign M_AXI_AWUSER  = 16'h0000;
-    assign M_AXI_AWVALID = (state == ST_WB_AW);
+    assign M_AXI_AWVALID = (wb_state == WB_AW);
 
     assign M_AXI_WDATA   = wb_wdata_mux;
     assign M_AXI_WSTRB   = wb_wstrb_mux;
     assign M_AXI_WLAST   = (wb_beat + 9'd1 == wb_burst);
-    assign M_AXI_WVALID  = (state == ST_WB_W);
-    assign M_AXI_BREADY  = (state == ST_WB_B);
+    assign M_AXI_WVALID  = (wb_state == WB_W);
+    assign M_AXI_BREADY  = 1'b1;
 
     integer d_i;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state           <= ST_IDLE;
-            NPU_done        <= 1'b0;
-            NPU_out         <= 32'd0;
-            last_err        <= 32'd0;
+            state            <= ST_IDLE;
+            NPU_done         <= 1'b0;
+            NPU_out          <= 32'd0;
+            last_err         <= 32'd0;
 
-            cfg_M           <= 8'd0;
-            cfg_N           <= 9'd0;
-            cfg_K           <= 12'd0;
-            cfg_K_words     <= 10'd0;
-            cfg_N_words     <= 7'd0;
-            cfg_num_groups  <= 2'd0;
-            cfg_zpA         <= 16'sd0;
-            cfg_zpB         <= 16'sd0;
-            cfg_zpOut       <= 16'sd0;
-            cfg_act_min     <= -8'sd128;
-            cfg_act_max     <= 8'sd127;
-            cfg_zpAB        <= 32'sd0;
-            cfg_quant_mult  <= 32'sd0;
-            cfg_lshift      <= 5'd0;
-            cfg_rshift      <= 5'd0;
-            cfg_a_stride    <= 32'd0;
-            cfg_b_stride    <= 32'd0;
-            cfg_c_stride    <= 32'd0;
-            cfg_bias_en     <= 1'b0;
+            cfg_M            <= 8'd0;
+            cfg_N            <= 9'd0;
+            cfg_K            <= 12'd0;
+            cfg_K_words      <= 10'd0;
+            cfg_N_words      <= 7'd0;
+            cfg_num_groups   <= 2'd0;
+            cfg_zpA          <= 16'sd0;
+            cfg_zpB          <= 16'sd0;
+            cfg_zpOut        <= 16'sd0;
+            cfg_act_min      <= -8'sd128;
+            cfg_act_max      <= 8'sd127;
+            cfg_zpAB         <= 32'sd0;
+            cfg_quant_mult   <= 32'sd0;
+            cfg_lshift       <= 5'd0;
+            cfg_rshift       <= 5'd0;
+            cfg_a_stride     <= 32'd0;
+            cfg_b_stride     <= 32'd0;
+            cfg_c_stride     <= 32'd0;
+            cfg_bias_en      <= 1'b0;
 
-            ew_off1         <= 16'sd0;
-            ew_off2         <= 16'sd0;
-            ew_out_off      <= 16'sd0;
-            ew_act_min      <= -8'sd128;
-            ew_act_max      <= 8'sd127;
-            ew_in1_mult     <= 32'sd0;
-            ew_in2_mult     <= 32'sd0;
-            ew_out_mult     <= 32'sd0;
-            ew_in1_rshift   <= 5'd0;
-            ew_in2_rshift   <= 5'd0;
-            ew_lshift       <= 5'd0;
-            ew_out_lshift   <= 5'd0;
-            ew_out_rshift   <= 5'd0;
-            ew_start        <= 1'b0;
-            ew_op           <= 2'd0;
-            ew_a4           <= 32'd0;
-            ew_b4           <= 32'd0;
+            ew_off1          <= 16'sd0;
+            ew_off2          <= 16'sd0;
+            ew_out_off       <= 16'sd0;
+            ew_act_min       <= -8'sd128;
+            ew_act_max       <= 8'sd127;
+            ew_in1_mult      <= 32'sd0;
+            ew_in2_mult      <= 32'sd0;
+            ew_out_mult      <= 32'sd0;
+            ew_in1_rshift    <= 5'd0;
+            ew_in2_rshift    <= 5'd0;
+            ew_lshift        <= 5'd0;
+            ew_out_lshift    <= 5'd0;
+            ew_out_rshift    <= 5'd0;
+            ew_start         <= 1'b0;
+            ew_op            <= 2'd0;
+            ew_a4            <= 32'd0;
+            ew_b4            <= 32'd0;
 
-            rd_start_cmd    <= 1'b0;
-            rd_start_mode   <= RMODE_A;
-            rd_start_addr   <= 32'd0;
-            rd_start_bytes  <= 12'd0;
-            rd_start_abank  <= 6'd0;
-            rd_start_abase  <= 10'd0;
-            rd_start_arow   <= 7'd0;
-            rd_start_bbuf   <= 1'b0;
-            rd_start_vbuf   <= 3'd0;
+            rd_start_cmd     <= 1'b0;
+            rd_start_mode    <= RMODE_A;
+            rd_start_addr    <= 32'd0;
+            rd_start_bytes   <= 19'd0;
+            rd_start_abank   <= 6'd0;
+            rd_start_abase   <= 10'd0;
+            rd_start_arow    <= 7'd0;
+            rd_start_bbuf    <= 1'b0;
+            rd_start_vbuf    <= 3'd0;
+            rd_start_cs_rows <= 8'd0;
+            rd_start_cs_wpr  <= 8'd0;
 
-            la_row          <= 8'd0;
-            la_addr         <= 32'd0;
-            la_grp_base     <= 10'd0;
+            wb_kick            <= 1'b0;
+            wb_kick_is_vbuf    <= 1'b0;
+            wb_kick_cbuf       <= 1'b0;
+            wb_kick_vbuf_id    <= 3'd0;
+            wb_kick_vbuf_words <= 8'd0;
+            wb_kick_addr       <= 32'd0;
+            c_comp_buf         <= 1'b0;
 
-            col_j           <= 9'd0;
-            b_cur_addr      <= 32'd0;
-            c_base_addr     <= 32'd0;
-            b_comp_buf      <= 1'b0;
-            b_comp_buf_d1   <= 1'b0;
-            prefetch_active <= 1'b0;
-            prefetch_err    <= 1'b0;
-            k_zp_prod       <= 32'sd0;
-            zpa_bsum_r      <= 36'sd0;
-            col_const_r     <= 32'sd0;
+            la_row           <= 8'd0;
+            la_addr          <= 32'd0;
+            la_grp_base      <= 10'd0;
+            la_contig        <= 1'b0;
 
-            grp             <= 2'd0;
-            grp_a_base      <= 10'd0;
-            k_idx           <= 10'd0;
-            abuf_re         <= 1'b0;
-            abuf_raddr      <= 10'd0;
+            col_j            <= 9'd0;
+            b_cur_addr       <= 32'd0;
+            c_base_addr      <= 32'd0;
+            run_is_async     <= 1'b0;
+            b_comp_buf       <= 1'b0;
+            b_comp_buf_d1    <= 1'b0;
+            prefetch_active  <= 1'b0;
+            prefetch_err     <= 1'b0;
+            k_zp_prod        <= 32'sd0;
+            zpa_bsum_r       <= 36'sd0;
+            col_const_r      <= 32'sd0;
 
-            vec_words       <= 8'd0;
-            vec_src1        <= 3'd0;
-            vec_src2        <= 3'd0;
-            vec_dst         <= 3'd0;
-            vec_no_write    <= 1'b0;
-            vec_op          <= 2'd0;
-            vec_smode       <= 2'd0;
-            vec_scalar4     <= 32'd0;
-            vec_rd_idx      <= 8'd0;
-            vec_wr_idx      <= 8'd0;
-            vec_rd_done     <= 1'b0;
-            vec_bram_v      <= 1'b0;
-            vec_sum         <= 32'sd0;
-            wb_is_vbuf      <= 1'b0;
-            wb_vbuf_id      <= 3'd0;
-            wb_vbuf_words   <= 8'd0;
-            b_re            <= 1'b0;
-            b_raddr         <= 9'd0;
-            bias_re         <= 1'b0;
-            bias_raddr      <= 8'd0;
+            grp              <= 2'd0;
+            grp_a_base       <= 10'd0;
+            k_idx            <= 10'd0;
+            abuf_re          <= 1'b0;
+            abuf_raddr       <= 10'd0;
+            b_re             <= 1'b0;
+            b_raddr          <= 9'd0;
+            bias_re          <= 1'b0;
+            bias_raddr       <= 8'd0;
+            mac_bram_valid   <= 1'b0;
+            mac_bram_first   <= 1'b0;
+            mac_bram_last    <= 1'b0;
+            mac_in_valid     <= 1'b0;
+            mac_in_first     <= 1'b0;
+            mac_in_last      <= 1'b0;
 
-            mac_bram_valid  <= 1'b0;
-            mac_bram_first  <= 1'b0;
-            mac_bram_last   <= 1'b0;
-            mac_in_valid    <= 1'b0;
-            mac_in_first    <= 1'b0;
-            mac_in_last     <= 1'b0;
-
-            drain_active    <= 1'b0;
-            drain_cnt       <= 7'd0;
-            drain_limit     <= 7'd0;
-            drain_row_idx   <= 7'd0;
-            drain_c_waddr   <= 12'd0;
-            drain_c_lane    <= 2'd0;
-            drain_col_const <= 32'sd0;
+            drain_active     <= 1'b0;
+            drain_cnt        <= 7'd0;
+            drain_limit      <= 7'd0;
+            drain_row_idx    <= 7'd0;
+            drain_c_waddr    <= 12'd0;
+            drain_c_lane     <= 2'd0;
+            drain_col_const  <= 32'sd0;
             for (d_i = 0; d_i < 64; d_i = d_i + 1) begin
                 dot_latch[d_i] <= 32'sd0;
             end
 
-            wb_row          <= 8'd0;
-            wb_row_addr     <= 32'd0;
-            wb_buf_base     <= 12'd0;
-            wb_start_off    <= 2'd0;
-            wb_cur_addr     <= 32'd0;
-            wb_beats_left   <= 8'd0;
-            wb_beat_global  <= 8'd0;
-            wb_burst        <= 9'd0;
-            wb_beat         <= 9'd0;
-            wb_prev_word    <= 32'd0;
-            wb_cur_word     <= 32'd0;
+            vec_words        <= 8'd0;
+            vec_src1         <= 3'd0;
+            vec_src2         <= 3'd0;
+            vec_dst          <= 3'd0;
+            vec_no_write     <= 1'b0;
+            vec_op           <= 2'd0;
+            vec_smode        <= 2'd0;
+            vec_scalar4      <= 32'd0;
+            vec_rd_idx       <= 8'd0;
+            vec_wr_idx       <= 8'd0;
+            vec_rd_done      <= 1'b0;
+            vec_bram_v       <= 1'b0;
+            vec_sum          <= 32'sd0;
+
+            pend_addr        <= 32'd0;
+            pend_words       <= 8'd0;
+            pend_vbuf_id     <= 3'd0;
+            pend_st_async    <= 1'b0;
+            pend_cs_rows     <= 8'd0;
+            pend_cs_wpr      <= 8'd0;
+            csum_rd_hi       <= 1'b0;
         end else begin
+            // Default 1-cycle pulses
             NPU_done       <= 1'b0;
             rd_start_cmd   <= 1'b0;
+            wb_kick        <= 1'b0;
             ew_start       <= 1'b0;
             abuf_re        <= 1'b0;
             b_re           <= 1'b0;
@@ -1001,16 +1353,19 @@ module NPU (
             mac_bram_first <= 1'b0;
             mac_bram_last  <= 1'b0;
 
-            mac_in_valid   <= mac_bram_valid;
-            mac_in_first   <= mac_bram_first;
-            mac_in_last    <= mac_bram_last;
-            b_comp_buf_d1  <= b_comp_buf;
+            // Pipeline BRAM read -> MAC array input
+            mac_in_valid  <= mac_bram_valid;
+            mac_in_first  <= mac_bram_first;
+            mac_in_last   <= mac_bram_last;
+            b_comp_buf_d1 <= b_comp_buf;
 
+            // Track B-column prefetch completion concurrently with compute
             if (prefetch_active && rd_done_pulse) begin
                 prefetch_active <= 1'b0;
                 if (rd_err) prefetch_err <= 1'b1;
             end
 
+            // Epilogue drain runs concurrently with next group/column compute
             if (drain_active) begin
                 if (drain_cnt + 7'd1 == drain_limit) begin
                     drain_active <= 1'b0;
@@ -1024,12 +1379,13 @@ module NPU (
             case (state)
                 ST_IDLE: begin
                     if (NPU_start) begin
-                        NPU_out <= 32'd0;
+                        NPU_out  <= 32'd0;
+                        last_err <= 32'd0;
+
                         if (funct3_i[2:0] == 3'd0) begin
-                            NPU_out <= rs1_i + rs2_i + funct7_i;
-                            state   <= ST_DONE;
+                            NPU_out  <= rs1_i + rs2_i + funct7_i;
+                            NPU_done <= 1'b1;
                         end else if (funct3_i[2:0] == 3'd5) begin
-                            // 4-lane Elementwise SIMD + Streaming Vector-EW DMA engine
                             case (funct7_i[3:0])
                                 4'd0: begin // EW_CFG_OFF
                                     ew_off1    <= rs1_i[15:0];
@@ -1068,35 +1424,49 @@ module NPU (
                                     ew_b4    <= rs2_i;
                                     state    <= ST_EW_WAIT;
                                 end
-                                4'd8: begin // EW_DMA_LD: rs1=addr, rs2={buf_id[18:16], words[7:0]}
+                                4'd8: begin // EW_DMA_LD
                                     if (rs2_i[7:0] == 8'd0 || rs2_i[7:0] > 8'd128 || rs2_i[18:16] > 3'd4) begin
                                         NPU_out  <= 32'd1;
                                         last_err <= 32'd1;
                                         state    <= ST_DONE;
+                                    end else if (wb_vbuf_active && wb_vbuf_id_eff == rs2_i[18:16]) begin
+                                        pend_addr    <= rs1_i;
+                                        pend_words   <= rs2_i[7:0];
+                                        pend_vbuf_id <= rs2_i[18:16];
+                                        state        <= ST_VLD_WAIT_WB;
                                     end else begin
                                         rd_start_cmd   <= 1'b1;
                                         rd_start_mode  <= RMODE_VBUF;
                                         rd_start_addr  <= rs1_i;
-                                        rd_start_bytes <= {2'd0, rs2_i[7:0], 2'b00};
+                                        rd_start_bytes <= {9'd0, rs2_i[7:0], 2'b00};
                                         rd_start_vbuf  <= rs2_i[18:16];
                                         state          <= ST_VLD_WAIT;
                                     end
                                 end
-                                4'd9: begin // EW_DMA_ST: rs1=addr(4B-aligned), rs2={buf_id[18:16], words[7:0]}
+                                4'd9, 4'd13: begin // EW_DMA_ST (9=blocking) / EW_DMA_ST_ASYNC (13=async)
                                     if (rs1_i[1:0] != 2'b00 || rs2_i[7:0] == 8'd0 ||
                                         rs2_i[7:0] > 8'd128 || rs2_i[18:16] > 3'd4) begin
                                         NPU_out  <= 32'd1;
                                         last_err <= 32'd1;
                                         state    <= ST_DONE;
+                                    end else if (wb_busy) begin
+                                        pend_addr     <= rs1_i;
+                                        pend_words    <= rs2_i[7:0];
+                                        pend_vbuf_id  <= rs2_i[18:16];
+                                        pend_st_async <= (funct7_i[3:0] == 4'd13);
+                                        state         <= ST_VST_WAIT_WB;
                                     end else begin
-                                        wb_is_vbuf     <= 1'b1;
-                                        wb_vbuf_id     <= rs2_i[18:16];
-                                        wb_vbuf_words  <= rs2_i[7:0];
-                                        wb_start_off   <= 2'd0;
-                                        wb_cur_addr    <= rs1_i;
-                                        wb_beats_left  <= rs2_i[7:0];
-                                        wb_beat_global <= 8'd0;
-                                        state          <= ST_WB_AW;
+                                        wb_kick            <= 1'b1;
+                                        wb_kick_is_vbuf    <= 1'b1;
+                                        wb_kick_vbuf_id    <= rs2_i[18:16];
+                                        wb_kick_vbuf_words <= rs2_i[7:0];
+                                        wb_kick_addr       <= rs1_i;
+                                        if (funct7_i[3:0] == 4'd13) begin
+                                            NPU_done <= 1'b1;
+                                            state    <= ST_IDLE;
+                                        end else begin
+                                            state <= ST_WAIT_WB_DONE;
+                                        end
                                     end
                                 end
                                 4'd10: begin // EW_VEC_OP
@@ -1118,7 +1488,33 @@ module NPU (
                                         vec_rd_done  <= 1'b0;
                                         vec_bram_v   <= 1'b0;
                                         vec_sum      <= 32'sd0;
-                                        state        <= ST_VEC_RUN;
+                                        state        <= ST_VEC_WAIT_WB;
+                                    end
+                                end
+                                4'd11: begin // EW_COL_SUM: rs1=addr(4B), rs2={rows[15:8], words_per_row[7:0]}
+                                    if (rs1_i[1:0] != 2'b00 || rs2_i[15:8] == 8'd0 ||
+                                        rs2_i[7:0] < 8'd2 || rs2_i[7:0] > 8'd128) begin
+                                        NPU_out  <= 32'd1;
+                                        last_err <= 32'd1;
+                                        state    <= ST_DONE;
+                                    end else begin
+                                        pend_addr    <= rs1_i;
+                                        pend_cs_rows <= rs2_i[15:8];
+                                        pend_cs_wpr  <= rs2_i[7:0];
+                                        state        <= ST_CSUM_WAIT_WB;
+                                    end
+                                end
+                                4'd12: begin // EW_CSUM_RD: rs1=pair_idx (0..255) -> {sum[2*i+1], sum[2*i]}
+                                    csum_rd_hi <= rs1_i[0];
+                                    state      <= ST_CSUM_RD_WAIT;
+                                end
+                                4'd14: begin // EW_WAIT_WB
+                                    if (!wb_busy) begin
+                                        NPU_out  <= wb_err ? 32'd3 : 32'd0;
+                                        NPU_done <= 1'b1;
+                                        state    <= ST_IDLE;
+                                    end else begin
+                                        state <= ST_WAIT_WB_DONE;
                                     end
                                 end
                                 default: begin
@@ -1184,7 +1580,7 @@ module NPU (
                                     state        <= ST_DONE;
                                 end
 
-                                4'd4: begin // LOAD_A
+                                4'd4: begin // LOAD_A (auto-uses contiguous stream when 4B-aligned & packed)
                                     if (cfg_M == 0 || cfg_K == 0) begin
                                         NPU_out  <= 32'd1;
                                         last_err <= 32'd1;
@@ -1193,7 +1589,10 @@ module NPU (
                                         la_row      <= 8'd0;
                                         la_addr     <= rs1_i;
                                         la_grp_base <= 10'd0;
-                                        state       <= ST_LA_START;
+                                        la_contig   <= (cfg_a_stride == {20'd0, cfg_K}) &&
+                                                       (cfg_K[1:0] == 2'b00) &&
+                                                       (rs1_i[1:0] == 2'b00);
+                                        state       <= ST_LA_WAIT_WB;
                                     end
                                 end
 
@@ -1210,12 +1609,12 @@ module NPU (
                                         rd_start_cmd   <= 1'b1;
                                         rd_start_mode  <= RMODE_BIAS;
                                         rd_start_addr  <= rs1_i;
-                                        rd_start_bytes <= {1'b0, cfg_N, 2'b00};
+                                        rd_start_bytes <= {8'd0, cfg_N, 2'b00};
                                         state          <= ST_LB_WAIT;
                                     end
                                 end
 
-                                4'd6: begin // RUN_AND_STORE
+                                4'd6, 4'd9: begin // RUN_AND_STORE (6=blocking) / RUN_ASYNC_STORE (9=async)
                                     if (cfg_M == 0 || cfg_N == 0 || cfg_K == 0) begin
                                         NPU_out  <= 32'd1;
                                         last_err <= 32'd1;
@@ -1223,6 +1622,7 @@ module NPU (
                                     end else begin
                                         b_cur_addr      <= rs1_i;
                                         c_base_addr     <= rs2_i;
+                                        run_is_async    <= (funct7_i[3:0] == 4'd9);
                                         col_j           <= 9'd0;
                                         b_comp_buf      <= 1'b0;
                                         prefetch_active <= 1'b0;
@@ -1239,6 +1639,16 @@ module NPU (
                                 4'd8: begin // GET_STATUS
                                     NPU_out <= last_err;
                                     state   <= ST_DONE;
+                                end
+
+                                4'd10: begin // GEMM_WAIT_WB
+                                    if (!wb_busy) begin
+                                        NPU_out  <= wb_err ? 32'd3 : 32'd0;
+                                        NPU_done <= 1'b1;
+                                        state    <= ST_IDLE;
+                                    end else begin
+                                        state <= ST_WAIT_WB_DONE;
+                                    end
                                 end
 
                                 default: begin
@@ -1259,6 +1669,17 @@ module NPU (
                     end
                 end
 
+                ST_VLD_WAIT_WB: begin
+                    if (!(wb_vbuf_active && wb_vbuf_id_eff == pend_vbuf_id)) begin
+                        rd_start_cmd   <= 1'b1;
+                        rd_start_mode  <= RMODE_VBUF;
+                        rd_start_addr  <= pend_addr;
+                        rd_start_bytes <= {9'd0, pend_words, 2'b00};
+                        rd_start_vbuf  <= pend_vbuf_id;
+                        state          <= ST_VLD_WAIT;
+                    end
+                end
+
                 ST_VLD_WAIT: begin
                     if (rd_done_pulse) begin
                         if (rd_err) begin
@@ -1269,6 +1690,28 @@ module NPU (
                         end
                         NPU_done <= 1'b1;
                         state    <= ST_IDLE;
+                    end
+                end
+
+                ST_VST_WAIT_WB: begin
+                    if (!wb_busy) begin
+                        wb_kick            <= 1'b1;
+                        wb_kick_is_vbuf    <= 1'b1;
+                        wb_kick_vbuf_id    <= pend_vbuf_id;
+                        wb_kick_vbuf_words <= pend_words;
+                        wb_kick_addr       <= pend_addr;
+                        if (pend_st_async) begin
+                            NPU_done <= 1'b1;
+                            state    <= ST_IDLE;
+                        end else begin
+                            state <= ST_WAIT_WB_DONE;
+                        end
+                    end
+                end
+
+                ST_VEC_WAIT_WB: begin
+                    if (!vec_wb_conflict) begin
+                        state <= ST_VEC_RUN;
                     end
                 end
 
@@ -1303,12 +1746,58 @@ module NPU (
                     end
                 end
 
-                // ---- LOAD_A: load M rows into 64-bank A_BUF ----
+                ST_CSUM_WAIT_WB: begin
+                    if (!wb_busy) begin
+                        rd_start_cmd     <= 1'b1;
+                        rd_start_mode    <= RMODE_CSUM;
+                        rd_start_addr    <= pend_addr;
+                        rd_start_bytes   <= {1'b0, cs_total_bytes_w};
+                        rd_start_cs_rows <= pend_cs_rows;
+                        rd_start_cs_wpr  <= pend_cs_wpr;
+                        state            <= ST_CSUM_WAIT;
+                    end
+                end
+
+                ST_CSUM_WAIT: begin
+                    if (rd_done_pulse) begin
+                        if (rd_err) begin
+                            NPU_out  <= 32'd2;
+                            last_err <= 32'd2;
+                        end
+                        NPU_done <= 1'b1;
+                        state    <= ST_IDLE;
+                    end
+                end
+
+                ST_CSUM_RD_WAIT: begin
+                    NPU_out  <= csum_rd_hi ? csum_q[63:32] : csum_q[31:0];
+                    NPU_done <= 1'b1;
+                    state    <= ST_IDLE;
+                end
+
+                // ---- LOAD_A: wait for any prior async writeback, then load A ----
+                ST_LA_WAIT_WB: begin
+                    if (!wb_busy) begin
+                        if (la_contig) begin
+                            rd_start_cmd   <= 1'b1;
+                            rd_start_mode  <= RMODE_A_CONTIG;
+                            rd_start_addr  <= la_addr;
+                            rd_start_bytes <= la_contig_bytes_w;
+                            rd_start_abank <= 6'd0;
+                            rd_start_abase <= 10'd0;
+                            rd_start_arow  <= 7'd0;
+                            state          <= ST_LA_WAIT;
+                        end else begin
+                            state <= ST_LA_START;
+                        end
+                    end
+                end
+
                 ST_LA_START: begin
                     rd_start_cmd   <= 1'b1;
                     rd_start_mode  <= RMODE_A;
                     rd_start_addr  <= la_addr;
-                    rd_start_bytes <= cfg_K;
+                    rd_start_bytes <= {7'd0, cfg_K};
                     rd_start_abank <= la_row[5:0];
                     rd_start_abase <= la_grp_base;
                     rd_start_arow  <= la_row[6:0];
@@ -1321,7 +1810,7 @@ module NPU (
                             NPU_out  <= 32'd2;
                             last_err <= 32'd2;
                             state    <= ST_DONE;
-                        end else if (la_row + 8'd1 == cfg_M) begin
+                        end else if (la_contig || (la_row + 8'd1 == cfg_M)) begin
                             state <= ST_DONE;
                         end else begin
                             la_row  <= la_row + 8'd1;
@@ -1349,7 +1838,7 @@ module NPU (
                     rd_start_cmd   <= 1'b1;
                     rd_start_mode  <= RMODE_B;
                     rd_start_addr  <= b_cur_addr;
-                    rd_start_bytes <= cfg_K;
+                    rd_start_bytes <= {7'd0, cfg_K};
                     rd_start_bbuf  <= 1'b0;
                     state          <= ST_RUN_WAIT_B0;
                 end
@@ -1381,7 +1870,7 @@ module NPU (
                         rd_start_cmd    <= 1'b1;
                         rd_start_mode   <= RMODE_B;
                         rd_start_addr   <= b_cur_addr + cfg_b_stride;
-                        rd_start_bytes  <= cfg_K;
+                        rd_start_bytes  <= {7'd0, cfg_K};
                         rd_start_bbuf   <= ~b_comp_buf;
                         prefetch_active <= 1'b1;
                     end
@@ -1458,73 +1947,33 @@ module NPU (
                 end
 
                 ST_RUN_DRAIN_ALL: begin
-                    if (!drain_active && !req_busy) begin
-                        wb_is_vbuf  <= 1'b0;
-                        wb_row      <= 8'd0;
-                        wb_row_addr <= c_base_addr;
-                        wb_buf_base <= 12'd0;
-                        state       <= ST_WB_ROW_INIT;
-                    end
-                end
-
-                ST_WB_ROW_INIT: begin
-                    wb_start_off   <= wb_row_addr[1:0];
-                    wb_cur_addr    <= {wb_row_addr[31:2], 2'b00};
-                    wb_beats_left  <= wb_row_total_bytes[9:2];
-                    wb_beat_global <= 8'd0;
-                    wb_prev_word   <= 32'd0;
-                    state          <= ST_WB_AW;
-                end
-
-                ST_WB_AW: begin
-                    if (M_AXI_AWREADY) begin
-                        wb_burst <= wb_next_burst;
-                        wb_beat  <= 9'd0;
-                        state    <= ST_WB_PRIME;
-                    end
-                end
-
-                ST_WB_PRIME: begin
-                    wb_cur_word <= wb_is_vbuf ? vbuf_q_wb : c_rdata;
-                    state       <= ST_WB_W;
-                end
-
-                ST_WB_W: begin
-                    if (M_AXI_WREADY) begin
-                        wb_prev_word   <= wb_cur_word;
-                        wb_cur_word    <= wb_is_vbuf ? vbuf_q_wb : c_rdata;
-                        wb_beat_global <= wb_beat_global + 8'd1;
-                        wb_beat        <= wb_beat + 9'd1;
-                        if (wb_beat + 9'd1 == wb_burst) begin
-                            state <= ST_WB_B;
-                        end
-                    end
-                end
-
-                ST_WB_B: begin
-                    if (M_AXI_BVALID) begin
-                        if (M_AXI_BRESP != 2'b00) begin
-                            wb_is_vbuf <= 1'b0;
-                            NPU_out    <= 32'd3;
-                            last_err   <= 32'd3;
-                            state      <= ST_DONE;
-                        end else if ({1'b0, wb_beats_left} == wb_burst) begin
-                            if (wb_is_vbuf) begin
-                                wb_is_vbuf <= 1'b0;
-                                state      <= ST_DONE;
-                            end else if (wb_row + 8'd1 == cfg_M) begin
-                                state <= ST_DONE;
-                            end else begin
-                                wb_row      <= wb_row + 8'd1;
-                                wb_row_addr <= wb_row_addr + cfg_c_stride;
-                                wb_buf_base <= wb_buf_base + {5'd0, cfg_N_words};
-                                state       <= ST_WB_ROW_INIT;
-                            end
+                    // Wait for requantizer AND any previous async writeback to finish,
+                    // then hand c_comp_buf to the writeback engine and flip c_comp_buf!
+                    if (!drain_active && !req_busy && !wb_busy) begin
+                        wb_kick         <= 1'b1;
+                        wb_kick_is_vbuf <= 1'b0;
+                        wb_kick_cbuf    <= c_comp_buf;
+                        wb_kick_addr    <= c_base_addr;
+                        c_comp_buf      <= ~c_comp_buf;
+                        if (run_is_async) begin
+                            NPU_done <= 1'b1;
+                            state    <= ST_IDLE;
                         end else begin
-                            wb_cur_addr   <= wb_cur_addr + {21'd0, wb_burst, 2'b00};
-                            wb_beats_left <= wb_beats_left - wb_burst[7:0];
-                            state         <= ST_WB_AW;
+                            state <= ST_WAIT_WB_DONE;
                         end
+                    end
+                end
+
+                ST_WAIT_WB_DONE: begin
+                    // Note: wb_kick takes 1 cycle to move wb_state out of WB_IDLE;
+                    // wait until wb_kick is low AND wb_state is back to WB_IDLE.
+                    if (!wb_kick && !wb_busy) begin
+                        if (wb_err) begin
+                            NPU_out  <= 32'd3;
+                            last_err <= 32'd3;
+                        end
+                        NPU_done <= 1'b1;
+                        state    <= ST_IDLE;
                     end
                 end
 

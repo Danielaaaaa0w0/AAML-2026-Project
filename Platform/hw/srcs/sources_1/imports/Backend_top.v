@@ -152,7 +152,7 @@ wire control_mispredict = control_resolved &&
 
 wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
 
-wire redirect_flush = control_mispredict | fencei_flush;
+(* max_fanout = 32 *) wire redirect_flush = control_mispredict | fencei_flush;
 
 // RAS speculative redirect -- see RAS.v's header comment for why this is
 // guaranteed mutually exclusive with redirect_flush firing the same cycle.

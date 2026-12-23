@@ -15,6 +15,7 @@ volatile int g_npu_broadcast_row0 = 0;
 volatile int g_npu_skip_a_clean = 0;
 volatile int g_npu_skip_b_clean = 0;
 volatile int g_npu_skip_c_flush = 0;
+const int8_t* g_npu_bmm_rhs_vraw = nullptr;
 
 namespace {
 
@@ -85,6 +86,13 @@ static inline uint32_t npu_run_store(const int8_t* b_ptr, int8_t* c_ptr) {
   return cfu_op6_hw(6, reinterpret_cast<uintptr_t>(b_ptr),
                     reinterpret_cast<uintptr_t>(c_ptr));
 }
+
+static inline uint32_t npu_run_async_store(const int8_t* b_ptr, int8_t* c_ptr) {
+  return cfu_op6_hw(9, reinterpret_cast<uintptr_t>(b_ptr),
+                    reinterpret_cast<uintptr_t>(c_ptr));
+}
+
+static inline uint32_t npu_gemm_wait_wb() { return cfu_op6_hw(10, 0u, 0u); }
 
 }  // namespace
 
@@ -191,7 +199,13 @@ void npu_gemm_int8(
           b_data + static_cast<size_t>(n0) * static_cast<size_t>(b_stride);
       int8_t* c_tile =
           c_data + static_cast<size_t>(m0) * static_cast<size_t>(c_stride) + n0;
-      npu_run_store(b_tile, c_tile);
+      if (n0 + n_tile_max < N) {
+        // Overlap C_BUF writeback with next N-tile's BIAS + B DMA + MAC compute
+        npu_run_async_store(b_tile, c_tile);
+      } else {
+        // Final N-tile blocks until all AXI writebacks + BVALID commit to DDR
+        npu_run_store(b_tile, c_tile);
+      }
     }
   }
 }

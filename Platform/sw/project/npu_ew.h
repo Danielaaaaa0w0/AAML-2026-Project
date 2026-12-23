@@ -13,6 +13,7 @@ extern volatile int g_npu_broadcast_row0;
 extern volatile int g_npu_skip_a_clean;
 extern volatile int g_npu_skip_b_clean;
 extern volatile int g_npu_skip_c_flush;
+extern const int8_t* g_npu_bmm_rhs_vraw;
 
 static inline int npu_eff_rows(int total_rows) {
   const int lim = g_npu_active_rows;
@@ -104,6 +105,32 @@ static inline int32_t npu_ew_vec_op(int op, int dst_id, int src1_id,
       static_cast<uint32_t>(words & 0x3FF);
   return static_cast<int32_t>(cfu_op5_hw(10, cmd, 0u));
 }
+
+// v5 Wire-Speed 512-Channel Column-Sum & Overlapped Async Vector Store
+// EW_COL_SUM: streams rows x (4*words_per_row) bytes from 4B-aligned addr
+// and accumulates 4*words_per_row exact signed int16 column sums in CSUM_RAM.
+static inline uint32_t npu_ew_col_sum(const void* addr, int rows,
+                                      int words_per_row) {
+  uint32_t rs2 = (static_cast<uint32_t>(rows & 0xFF) << 8) |
+                 static_cast<uint32_t>(words_per_row & 0xFF);
+  return cfu_op5_hw(11, reinterpret_cast<uintptr_t>(addr), rs2);
+}
+
+// EW_CSUM_RD: reads pair_idx (0..255) -> {int16 sum[2*p+1], int16 sum[2*p]}.
+static inline uint32_t npu_ew_csum_rd(int pair_idx) {
+  return cfu_op5_hw(12, static_cast<uint32_t>(pair_idx & 0xFF), 0u);
+}
+
+// EW_DMA_ST_ASYNC: non-blocking burst store from vbuf[buf_id] to 4B-aligned addr.
+// Overlaps with subsequent EW_DMA_LD / EW_VEC_OP on other vbuf banks.
+static inline void npu_ew_dma_st_async(int buf_id, void* addr, int words) {
+  uint32_t rs2 = (static_cast<uint32_t>(buf_id & 7) << 16) |
+                 static_cast<uint32_t>(words & 0xFF);
+  cfu_op5_hw(13, reinterpret_cast<uintptr_t>(addr), rs2);
+}
+
+// EW_WAIT_WB: waits for all in-flight async writebacks + AXI BVALID.
+static inline uint32_t npu_ew_wait_wb() { return cfu_op5_hw(14, 0u, 0u); }
 
 #endif  // defined(__riscv) && !defined(CFU_SOFTWARE_DEFINED)
 
